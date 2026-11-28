@@ -2558,6 +2558,32 @@ static HW_NOINLINE HW_HOT_O2 void HW_Worker_ProcessJob(
     }
 #endif
 
+#if HW_WALK2 && !defined(SATURN_WIN32) && !defined(HW_WALK2_TU) && !defined(HW_SLAVE_TU)
+    if (solid_count > 0 && sub_idx >= HW_W2_VISIT_CAP)
+    {
+        const int xw = HW_W2_SHARE[1];
+        if (xw < (320 >> 5) && HW_W2_SHARE[0] != 0)
+        {
+            unsigned sn = ((volatile sub_range_t *)((uint32_t)saturn_sub_ranges | SATURN_WRAM_H_UNCACHED))[sub_idx].subnum;
+            int shared = q_count < HW_SPLIT_MIN_Q && sn < 2048u && (HW_W2_U8(hw_w2_pred)[sn >> 3] & (1u << (sn & 7)));
+            for (int w = xw; w < (320 >> 5); w++)
+            {
+                fctx->solid[w] = shared ? 0u : 0xFFFFFFFFu;
+                if (shared) { fctx->solid_any &= ~hw_bit_lut[w]; fctx->solid_summary &= ~hw_bit_lut[w]; }
+                else        { fctx->solid_any |=  hw_bit_lut[w]; fctx->solid_summary |=  hw_bit_lut[w]; }
+            }
+            if (shared)
+            {
+                fctx->ap_ytop = 0;
+                fctx->ap_ybot = (uint8_t)fctx->vh;
+                ap_ytop = 0;
+                ap_ybot = fctx->vh;
+            }
+            /* 0x80 a floor job ran, 4 it covers the slave's columns, 1 floor, 2 ceiling */
+            HW_W2_U8(hw_w2_mflag)[sub_idx] = (uint8_t)(0x80 | (shared ? 4 : 0) | (emit_floor ? 1 : 0) | (emit_ceil ? 2 : 0));
+        }
+    }
+#endif
     const int cam_x16      = fctx->cam_x16;
     const int cam_y16      = fctx->cam_y16;
     const fixed_t vcos     = fctx->vcos;
@@ -4087,7 +4113,16 @@ static int HW_StealPick(volatile hw_slave_ipc_t *ipc, unsigned int kk)
     {
         const volatile sub_range_t *r =
             &((const volatile sub_range_t *)((uint32_t)saturn_sub_ranges | SATURN_WRAM_H_UNCACHED))[vis];
-        if (r->m_count == 0 && (int)saturn_cmd_m_count + need < CMDBUF_M_CAP)
+        int w2_shared = 0;
+#if HW_WALK2 && !defined(SATURN_WIN32)
+        /* a shared floor must be in cmd_s: the slave's visit refers to it */
+        if (HW_W2_SHARE[0] != 0 && HW_W2_SHARE[1] < (320 >> 5))
+        {
+            unsigned sn = r->subnum;
+            w2_shared = sn < 2048u && (HW_W2_U8(hw_w2_pred)[sn >> 3] & (1u << (sn & 7)));
+        }
+#endif
+        if (!w2_shared && r->m_count == 0 && (int)saturn_cmd_m_count + need < CMDBUF_M_CAP)
             return 1;
     }
     if (saturn_master_flat_q + need < CMDBUF_S_CAP)
@@ -4198,6 +4233,8 @@ static HW_NOINLINE HW_HOT_O2 void HW_RenderSubsectorBakedFlats(int sub_idx, int 
     if (q_count <= 0 || v_count <= 0)
         return;
 
+    const int w2_flags_in = fully_inside;
+    (void)w2_flags_in;
     const fixed_t vz = hw_viewz;
     int allow_sky  = (fully_inside >> 3) & 1;
     int use_lod1   = (fully_inside >> 4) & 1;
@@ -4245,6 +4282,29 @@ static HW_NOINLINE HW_HOT_O2 void HW_RenderSubsectorBakedFlats(int sub_idx, int 
         saturn_hw_flat_lod0_subs++;
     }
 
+#ifdef HW_WALK2_TU
+    if (HW_W2_SHARE[0] != 0 && (unsigned)subnum < 2048u && q_count < HW_SPLIT_MIN_Q)
+    {
+        const uint8_t bit = (uint8_t)(1u << (subnum & 7));
+        HW_W2_U8(hw_w2_svis)[subnum >> 3] |= bit;
+        if (HW_W2_U8(hw_w2_pred)[subnum >> 3] & bit)
+        {
+            int n = HW_W2_SHARE[2];
+            if (n < HW_W2_REQ_MAX)
+            {
+                volatile hw_w2_req_t *rq = &HW_W2_REQ[n];
+                rq->visit  = (uint16_t)sub_idx;
+                rq->subnum = (uint16_t)subnum;
+                rq->flags  = (uint16_t)w2_flags_in;
+                rq->want   = (uint16_t)((emit_floor ? 1 : 0) | (emit_ceil ? 2 : 0));
+                HW_W2_SHARE[2] = n + 1;
+                if (((int16_t)sec->ceilingpic == -1) && allow_sky)
+                    saturn_hw_sky_visible = 1;      /* as the job would */
+                return;
+            }
+        }
+    }
+#endif
     hw_flat_job_t job __attribute__((aligned(16)));
     job.verts = &saturn_baked_flat_verts[v_first];
     job.quads = &saturn_baked_flat_quads[q_first];

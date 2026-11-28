@@ -73,6 +73,23 @@ typedef struct {
 extern hw_w2_mail_t hw_w2_mail;     /* saturn_hw_render.o */
 #define HW_W2_MAIL ((volatile hw_w2_mail_t *)((uintptr_t)&hw_w2_mail | 0x20000000u))
 
+/* Shared floors (2026-11-28). An area crossing the split column used to have
+ * its floor/ceiling built by both CPUs. Prediction: areas both drew floors
+ * for last frame (hw_w2_pred). The master's job for such an area covers the
+ * whole width (slave columns open, full row window); the slave only records
+ * a request. After both walks (HW_W2_Wait) every request is checked against
+ * this frame's master jobs (hw_w2_mflag): found -> the slave's visit points
+ * at the same quads, not found -> the master draws it then. All cache-through.
+ * hw_w2_share: [0] on [1] split column word (>= 10: frame not split)
+ * [2] requests this frame [3] hits [4] late jobs (cumulative) */
+#define HW_W2_REQ_MAX 96
+typedef struct { uint16_t visit, subnum, flags, want; } hw_w2_req_t;
+extern volatile int32_t hw_w2_share[8];
+extern uint8_t hw_w2_pred[256], hw_w2_svis[256], hw_w2_mflag[384];
+extern hw_w2_req_t hw_w2_req[HW_W2_REQ_MAX];
+#define HW_W2_U8(a)  ((volatile uint8_t *)((uintptr_t)(a) | 0x20000000u))
+#define HW_W2_SHARE  ((volatile int32_t *)((uintptr_t)hw_w2_share | 0x20000000u))
+#define HW_W2_REQ    ((volatile hw_w2_req_t *)((uintptr_t)hw_w2_req | 0x20000000u))
 /* slave copy entry points (saturn_hw_walk2.o; the only globals it keeps) */
 void hw_w2_entry(void);             /* slave CPU: one split frame */
 void hw_w2_init(void);              /* master CPU, once: buffers for the copy */

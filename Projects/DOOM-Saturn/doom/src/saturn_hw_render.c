@@ -1605,6 +1605,13 @@ extern byte *Saturn_SpritePatchPeek(int s, int *w, int *h, int *lofs, int *tofs)
 #ifndef HW_WALK2_TU
 /* ---- master side ---- */
 hw_w2_mail_t hw_w2_mail __attribute__((aligned(16)));
+#ifndef HW_W2_SHARE_FLOORS
+#define HW_W2_SHARE_FLOORS 1
+#endif
+volatile int32_t hw_w2_share[8] __attribute__((aligned(16))) = { HW_W2_SHARE_FLOORS, 99 };
+uint8_t hw_w2_pred[256] __attribute__((aligned(16))), hw_w2_svis[256] __attribute__((aligned(16)));
+uint8_t hw_w2_mflag[384] __attribute__((aligned(16)));
+hw_w2_req_t hw_w2_req[HW_W2_REQ_MAX] __attribute__((aligned(16)));
 /* Split control (cache-through, pokeable): 0 = off, 1 = fixed column
  * hw_w2_fix_x (the slave renders [x, 320); 0 = the slave renders all),
  * 2 = automatic column, every frame split, 3 = dynamic: split only the
@@ -1703,6 +1710,68 @@ static unsigned int hw_w2_cost[2];              /* recent cost per choice (FRT t
 static int hw_w2_age[2];                        /* frames since that choice ran */
 static int hw_w2_every[2] = { HW_W2_PROBE_MIN, HW_W2_PROBE_MIN };
 static int hw_w2_timed = 0;                     /* this frame is timed (mode 3) */
+/* Column memory (2026-11-28): the wait rule alone moves the column every
+ * frame, so it bounced between a good column and a worse neighbour. Keep
+ * each column's measured cost; go to a neighbour only if it measured
+ * cheaper or has not been measured for hw_w2_hold frames. A cost jump
+ * (> 1/8) at the same column = the view changed: forget everything. */
+#ifndef HW_W2_XMEM
+#define HW_W2_XMEM 1
+#endif
+#define HW_W2_HOLD_MIN 16
+#define HW_W2_HOLD_MAX 64
+static int hw_w2_want = 1;
+static unsigned int hw_w2_xcost[HW_VIEW_W >> 5];
+static int hw_w2_xat[HW_VIEW_W >> 5];
+static int hw_w2_tick = 0, hw_w2_hold = HW_W2_HOLD_MIN, hw_w2_xfrom = -1;
+static HW_NOINLINE HW_COLD_OS void HW_W2_ColumnStep(unsigned int c)
+{
+    const int i = hw_w2_x >> 5, n_col = HW_VIEW_W >> 5;
+    unsigned int old = hw_w2_xcost[i];
+    int k, best = i;
+    if (old && (c > old + (old >> 3) || c + (c >> 3) < old))
+    {
+        for (k = 0; k < n_col; k++)
+            hw_w2_xcost[k] = 0;
+        hw_w2_hold = HW_W2_HOLD_MIN;
+        old = 0;
+    }
+    c = old ? (old + c) >> 1 : c;
+    hw_w2_xcost[i] = c;
+    hw_w2_xat[i] = hw_w2_tick;
+    for (k = 0; k < 2; k++)
+    {
+        int j = k ? i - hw_w2_want : i + hw_w2_want;
+        if (j >= 1 && j < n_col && hw_w2_xcost[j] && hw_w2_tick - hw_w2_xat[j] < hw_w2_hold &&
+            hw_w2_xcost[j] + (c >> 6) < hw_w2_xcost[best])
+            best = j;
+    }
+    if (best != i)
+    {
+        if (best == hw_w2_xfrom)        /* that step did not pay: look less often */
+        {
+            if (hw_w2_hold < HW_W2_HOLD_MAX)
+                hw_w2_hold <<= 1;
+        }
+        else
+            hw_w2_hold = HW_W2_HOLD_MIN;
+    }
+    else
+    {
+        for (k = 0; k < 2; k++)
+        {
+            int j = k ? i - hw_w2_want : i + hw_w2_want;
+            if (j >= 1 && j < n_col && (!hw_w2_xcost[j] || hw_w2_tick - hw_w2_xat[j] >= hw_w2_hold))
+            {
+                best = j;
+                break;
+            }
+        }
+    }
+    if (best != i)
+        hw_w2_xfrom = i;
+    hw_w2_auto_x = best << 5;
+}
 static unsigned short hw_w2_f0;
 static unsigned int hw_w2_v0;
 
@@ -1711,6 +1780,7 @@ static unsigned int hw_w2_v0;
 static void HW_W2_Decide(void)
 {
     hw_w2_split = 0;
+    HW_W2_SHARE[1] = 99;                /* not split (HW_W2_Kick sets the column) */
     hw_w2_timed = 0;
     saturn_w2_split_x = -1;
     hw_w_x0 = 0;
@@ -1774,6 +1844,9 @@ static void HW_W2_Kick(const byte *pvs_row)
     m->cmd_s = saturn_cmd_s;
     m->ranges = saturn_sub_ranges;
     __asm__ volatile("" ::: "memory");
+    HW_W2_SHARE[1] = hw_w2_x >> 5;
+    HW_W2_SHARE[2] = 0;
+    __asm__ volatile("" ::: "memory");
     m->seq = ++hw_w2_seq;               /* the slave worker loop starts hw_w2_entry */
     hw_asm_bsp_ctx[HW_BSP_CTX_LEAF] = (const void *)HW_W2_LeafPoll;
     hw_w2_t0 = SAT_FRT();
@@ -1802,6 +1875,71 @@ static void HW_W2_EndWalk(void)
         hw_w2_ve = saturn_vbl_count;
         hw_w2_fe = SAT_FRT();
     } while (__builtin_expect(saturn_vbl_count != hw_w2_ve, 0));
+}
+
+/* Shared floors: both walks and every floor job are done. Point the slave's
+ * requests at this frame's master quads, draw the ones the master did not
+ * build, and predict the next frame (saturn_hw_walk2.h). */
+static HW_NOINLINE HW_COLD_OS void HW_W2_ShareResolve(void)
+{
+    volatile sub_range_t *r = (volatile sub_range_t *)((uint32_t)saturn_sub_ranges | SATURN_WRAM_H_UNCACHED);
+    uint32_t next[64];
+    uint16_t sh_sn[HW_W2_REQ_MAX], sh_v[HW_W2_REQ_MAX];
+    int n_sh = 0, i, k;
+    const int vend = saturn_visit_count, n_req = HW_W2_SHARE[2];
+    const int mq0 = saturn_master_flat_q;
+    unsigned int extra = 0;
+    for (i = 0; i < 64; i++)
+        next[i] = 0;
+    for (i = HW_W2_VISIT_CAP; i < vend; i++)
+    {
+        unsigned f = HW_W2_U8(hw_w2_mflag)[i];
+        if (!f)
+            continue;
+        HW_W2_U8(hw_w2_mflag)[i] = 0;
+        unsigned sn = r[i].subnum;
+        if (sn >= 2048u)
+            continue;
+        ((uint8_t *)next)[sn >> 3] |= (uint8_t)(1u << (sn & 7));
+        if ((f & 4) && n_sh < HW_W2_REQ_MAX)
+        {
+            sh_sn[n_sh] = (uint16_t)(sn | ((f & 3) << 12));
+            sh_v[n_sh++] = (uint16_t)i;
+        }
+    }
+    for (k = 0; k < n_req; k++)
+    {
+        const volatile hw_w2_req_t *rq = &HW_W2_REQ[k];
+        unsigned sn = rq->subnum, want = rq->want, vis = rq->visit;
+        for (i = 0; i < n_sh; i++)
+            if ((sh_sn[i] & 0xFFFu) == sn)
+                break;
+        if (i < n_sh && ((sh_sn[i] >> 12) & want) == want)
+        {
+            r[vis].s_start = r[sh_v[i]].s_start;
+            r[vis].s_count = r[sh_v[i]].s_count;
+            extra += r[sh_v[i]].s_count;     /* delivered twice (once per half) */
+            HW_W2_SHARE[3]++;
+            continue;
+        }
+        /* wrong guess: draw it now, unoccluded (what is in front covers it) */
+        hw_solid_count = 0;
+        hw_solid_any = 0;
+        hw_solid_summary = 0;
+        HW_APERTURE->cur_sub_ytop = 0;
+        HW_APERTURE->cur_sub_ybot = (uint8_t)saturn_view_h;
+        HW_RenderSubsectorBakedFlats((int)vis, (int)sn, &sectors[subsectors[sn].sector], rq->flags);
+        HW_W2_SHARE[4]++;
+    }
+    /* the delivery's table-fit check counts these too (saturn_cmdbuf.c) */
+    extra += (unsigned int)(saturn_master_flat_q - mq0);
+    saturn_hw_flat_quads += extra;
+    for (i = 0; i < 64; i++)
+    {
+        volatile uint32_t *sv = (volatile uint32_t *)((uintptr_t)hw_w2_svis | 0x20000000u);
+        ((volatile uint32_t *)((uintptr_t)hw_w2_pred | 0x20000000u))[i] = next[i] & sv[i];
+        sv[i] = 0;
+    }
 }
 
 static void HW_W2_Wait(void)
@@ -1834,6 +1972,8 @@ static void HW_W2_Wait(void)
         hw_w2_out_m = hw_w2_out_s = hw_w2_out_v = 0;   /* deliver the master's half alone */
         return;
     }
+    if (HW_W2_SHARE[0] != 0)
+        HW_W2_ShareResolve();
     hw_w2_out_m = m->m_count;
     hw_w2_out_s = m->s_count;
     hw_w2_out_v = m->visit_count;
@@ -1854,13 +1994,14 @@ static void HW_W2_Wait(void)
     {
         unsigned int post = Saturn_ProfSpan(hw_w2_fe, hw_w2_ve);
         unsigned int walk = Saturn_ProfSpan(hw_w2_f0s, hw_w2_v0s) - post;
-        if (post > (walk >> 4))
+        hw_w2_want = (post > (walk >> 4)) ? 1 : -1;     /* slave slower: give it fewer columns */
+        if (!HW_W2_XMEM || !hw_w2_timed || !hw_w2_dyn)
         {
-            if (hw_w2_auto_x < HW_VIEW_W - 32)
-                hw_w2_auto_x += 32;     /* slave slower: give it fewer columns */
+            /* modes 1/2, and mode 3's probes out of unsplit frames */
+            int nx = hw_w2_auto_x + hw_w2_want * 32;
+            if (nx >= 32 && nx <= HW_VIEW_W - 32)
+                hw_w2_auto_x = nx;
         }
-        else if (hw_w2_auto_x > 32)
-            hw_w2_auto_x -= 32;
         hw_w2_stat[5] = walk;
         hw_w2_stat[6] = post;
     }
@@ -1874,6 +2015,9 @@ static void HW_W2_FrameEnd(void)
     hw_w2_timed = 0;
     unsigned int c = Saturn_ProfSpan(hw_w2_f0, hw_w2_v0);
     int m = hw_w2_split;                /* the choice this frame ran */
+    hw_w2_tick++;
+    if (HW_W2_XMEM && m && hw_w2_dyn)
+        HW_W2_ColumnStep(c);
     hw_w2_age[m] = 0;
     if (hw_w2_age[m ^ 1] < 0x7FFF)
         hw_w2_age[m ^ 1]++;
