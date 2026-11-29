@@ -168,7 +168,7 @@ void T_MoveFloor(floormove_t *floor)
 	
 	res = T_MovePlane(&floor->m,floor->speed,
 			floor->floordestheight,floor->crush,0,floor->direction);
-	if (!(gametic&3))
+	if (!(worldtic&3))
 		P_MoverSound(&floor->m,sfx_stnmov);
 	if (res == pastdest)
 	{
@@ -260,6 +260,8 @@ int EV_DoFloorTag(line_t *line,floor_e floortype, int tag)
 					P_FindLowestCeilingSurrounding(sec);
 				if (floor->floordestheight > sec->ceilingheight)
 					floor->floordestheight = sec->ceilingheight;
+				if (floortype == raiseFloorCrush)
+					floor->floordestheight -= 8*FRACUNIT;	/* vanilla: crush floors stop 8 below */
 				break;
 			case raiseFloorTurbo:
 				floor->direction = 1;

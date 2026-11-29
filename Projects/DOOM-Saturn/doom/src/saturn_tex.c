@@ -112,6 +112,23 @@ static byte   **sprite_raw;
 static sprhdr_t *sprite_hdr;
 
 static byte   *sprite_botz;
+/* 1 = sprite_cache[s] holds the row-trimmed MSPR form (per row: u8 left,
+ * u8 len, len pixels; 2026-11-20, -34% sprite memory so E3M6 fits the
+ * 2 MB zone) instead of a w*h rectangle. Expanded at VRAM upload. */
+static byte   *sprite_trim;
+/* bytes of the cart texture arena the current level's textures use */
+static unsigned int tex_arena_used;
+
+/* Free tail of the cart arena after this level's textures (16-aligned). */
+byte *Saturn_TexArenaFree(unsigned int *size)
+{
+    extern byte *Saturn_CartArena(unsigned int *size);
+    unsigned int asz = 0;
+    byte *a = Saturn_CartArena(&asz);
+    if (!a || tex_arena_used >= asz) { if (size) *size = 0; return NULL; }
+    if (size) *size = asz - tex_arena_used;
+    return a + tex_arena_used;
+}
 static byte   *sprite_gguard;
 
 int saturn_tex_comp_count = 0;
@@ -120,10 +137,33 @@ int saturn_tex_dirty = 1;
 #define SATURN_HRAM_BASE   (SATURN_WRAM_L_BASE + 0x00080000u)
 #define SATURN_HRAM_SIZE   0x00080000u
 #define SATURN_RTBL_SIZE   0x10000u
-#define SATURN_HWRAM_WANT  49152u
+/* High WRAM texture/flat/sprite source tier (hw_base, tried before the
+ * 16-bit Low WRAM tier and the very slow RAM cart). 2026-11-18: Jo 2026.1
+ * gives jo_malloc the High WRAM between its work area and the stack
+ * (zone 2, 0x060D5F00..0x060FBC00, ~138 KB free in game), so a large tier
+ * fits there; see SATURN_T0_OFF. */
+#ifndef SATURN_HWRAM_WANT
+#if defined(HW_WALK2) && HW_WALK2
+/* two-CPU split (2026-11-24): the slave's renderer copy (saturn_hw_walk2.c)
+ * takes ~85 KB of the High WRAM this tier lived in */
+#define SATURN_HWRAM_WANT  32768u
+#elif defined(HW_SLAVE_WALLS) && HW_SLAVE_WALLS
+/* slave walls (2026-11-24): its emitter copy (~17 KB) and the slave's
+ * 512-command region in saturn_cmd_m (16 KB) come out of this tier */
+#define SATURN_HWRAM_WANT  65536u
+#else
+#define SATURN_HWRAM_WANT  114688u   /* 112 KB (2026-11-18; was 48 KB with the tier off) */
+#endif
+#endif
 
+/* T0 = the High WRAM tier. ON since 2026-11-18 (5thPlanet, 12 static views
+ * pixel-identical and 0.1-0.5 ms faster; turning with SATURN_FLAT_FASTCOPY:
+ * courtyard 33.7 -> 26.8 ms/frame, E1M7 26.1 -> 22.7, E1M2 start 39.2 -> 36.5). */
 #ifndef SATURN_T0_OFF
-#define SATURN_T0_OFF 1
+#define SATURN_T0_OFF 0
+#endif
+#ifndef SATURN_FLAT_FASTCOPY
+#define SATURN_FLAT_FASTCOPY 1
 #endif
 #ifndef SATURN_T1_OFF
 #define SATURN_T1_OFF 0
@@ -199,8 +239,18 @@ static void *hram_alloc(int size)
 
     if (hram_ok)
     {
+        /* Fence off everything fixed in the tier window: the shadow
+         * framebuffer, the deferred-wall queue and the v1_evict list
+         * (contiguous 0x2D0000..0x2EFFFF). 2026-11-18 bug: only the shadow FB
+         * was skipped, so texture/patch data landed in 0x2E4000+ (E1M1 tier
+         * top 0x2EE300) and was overwritten by deferred-wall records (garbage
+         * rows in the E1M1 courtyard window walls) - and, in default builds,
+         * could be by the evict candidate list. Overflow goes to Z_Malloc. */
         const unsigned int fb_lo = SATURN_WRAM_L_BASE + SATURN_WRAM_L_SHADOW_FB_OFF - SATURN_HRAM_BASE;
-        const unsigned int fb_hi = fb_lo + SATURN_WRAM_L_SHADOW_FB_SIZE;
+        const unsigned int fb_hi = SATURN_WRAM_L_BASE + SATURN_WRAM_L_EVICT_OFF + SATURN_WRAM_L_EVICT_SIZE - SATURN_HRAM_BASE;
+        _Static_assert(SATURN_WRAM_L_SHADOW_FB_OFF + SATURN_WRAM_L_SHADOW_FB_SIZE == SATURN_WRAM_L_DEFER_OFF &&
+                       SATURN_WRAM_L_DEFER_OFF + SATURN_WRAM_L_DEFER_SIZE == SATURN_WRAM_L_EVICT_OFF,
+                       "tier fence assumes shadow FB, defer queue and evict list are contiguous");
         if (hram_used < fb_hi && hram_used + (unsigned int)adv > fb_lo)
             hram_used = fb_hi;
     }
@@ -217,6 +267,49 @@ static void *hram_alloc(int size)
 }
 
 void *Saturn_HramAlloc(int size) { return hram_alloc(size); }
+
+/* Low WRAM block for the level's pre-spawned mobjs (2026-11-27). They used
+ * to come from the Z zone = the RAM cart read uncached: in the E4M9 fight
+ * P_MobjThinker / sight / movement spent ~5 ms per frame on mobj reads.
+ * Reserved at the start of each level's texture placement (before the
+ * textures fill the tier); P_PreSpawnMobjs takes from it, overflow and
+ * later spawns still use the zone. */
+/* Default 0 (off): measured only ~0-1 frame on E4M9 (Low WRAM line fills
+ * cost about what the cart's single reads did), and the 40 KB it takes from
+ * the texture tier pushed E4M7's textures into the zone -> "Z_Malloc
+ * failed" on load (2026-11-27). Kept as a knob. */
+#ifndef SATURN_LW_MOBJ_RESERVE
+#define SATURN_LW_MOBJ_RESERVE 0u
+#endif
+static byte        *lw_mobj_block = NULL;
+static unsigned int lw_mobj_size = 0, lw_mobj_used = 0;
+unsigned int saturn_lw_mobj_used = 0;           /* debug */
+
+void Saturn_LwMobjReset(void)
+{
+    lw_mobj_block = NULL;
+    lw_mobj_size = lw_mobj_used = 0;
+    saturn_lw_mobj_used = 0;
+}
+
+static void lw_mobj_reserve(void)
+{
+    lw_mobj_block = (byte *)hram_alloc((int)SATURN_LW_MOBJ_RESERVE);
+    lw_mobj_size = lw_mobj_block ? SATURN_LW_MOBJ_RESERVE : 0;
+    lw_mobj_used = 0;
+}
+
+void *Saturn_LwMobjTake(unsigned int bytes)
+{
+    void *p;
+    bytes = (bytes + 15u) & ~15u;
+    if (!lw_mobj_block || lw_mobj_used + bytes > lw_mobj_size)
+        return NULL;
+    p = lw_mobj_block + lw_mobj_used;
+    lw_mobj_used += bytes;
+    saturn_lw_mobj_used = lw_mobj_used;
+    return p;
+}
 
 static unsigned int rtbl_used;
 
@@ -381,7 +474,7 @@ void Saturn_R_InitData(void)
             }
         }
 
-        texturetranslation = (uint8_t *)Z_Malloc((numtextures + 1) * sizeof(uint8_t), PU_STATIC);
+        texturetranslation = (uint16_t *)Z_Malloc((numtextures + 1) * sizeof(uint16_t), PU_STATIC);
         for (i = 0; i < numtextures; i++) texturetranslation[i] = i;
     }
     numdecals = 0; decals = NULL; texmips = false;
@@ -447,7 +540,9 @@ void Saturn_R_InitData(void)
     sprite_hdr = (sprhdr_t *)Z_Malloc(numsprites * sizeof(sprhdr_t), PU_STATIC);
     sprite_botz = (byte *)Z_Malloc(numsprites, PU_STATIC);
     sprite_gguard = (byte *)Z_Malloc(numsprites, PU_STATIC);
-    
+    sprite_trim = (byte *)Z_Malloc(numsprites, PU_STATIC);
+    D_memset(sprite_trim, 0, numsprites);
+
     D_memset(sprite_cache, 0, numsprites * sizeof(byte *));
     D_memset(sprite_raw, 0, numsprites * sizeof(byte *));
     D_memset(sprite_hdr, 0, numsprites * sizeof(sprhdr_t));
@@ -731,17 +826,59 @@ int Saturn_TexHeight(int texnum)
     return textures[t].height;
 }
 
-byte *Saturn_FlatData(int flatnum)
+/* 2026-11-23 guard: a hot flat's cart copy is written by the background
+ * fill queue (i_wad.c); before its entry is drained the cart bytes are
+ * garbage, and a flat used that early would be uploaded and kept as a
+ * permanent preloaded pyramid. 1 = flatpixels[f] can be read now;
+ * otherwise the lump is read through the WAD path (which streams an
+ * unfilled hot lump from CD). (The retail noise floors seen while adding
+ * this were the fill loop's queue overrun, fixed in i_wad.c.) */
+static int flat_pixels_ready(int f)
 {
     extern flattex_t *flatpixels;
-    if (flatnum < 0 || flatnum >= numflats) return NULL;
-    int f = flattranslation[flatnum];
-    if (f < 0 || f >= numflats) f = flatnum;
+    if (!flatpixels || !flatpixels[f].data[0])
+        return 0;
+#ifndef SATURN_WIN32
+    if (((uint32_t)flatpixels[f].data[0] & 0x07000000u) == 0x02000000u)
+    {
+        extern int Saturn_LumpResident(int lump, const unsigned char **cart_ptr_out,
+                                       unsigned int *cd_off_out);
+        const unsigned char *res_ptr;
+        unsigned int res_cd;
+        return Saturn_LumpResident(firstflat + f, &res_ptr, &res_cd);
+    }
+#endif
+    return 1;
+}
+
+/* Flat itself, no animation translation (warp textures key on the
+ * translated flat, saturn_vdp1.c Saturn_Vdp1_GetWarpSrca). */
+byte *Saturn_FlatDataExact(int f)
+{
+    extern flattex_t *flatpixels;
+    if (f < 0 || f >= numflats) return NULL;
     
     if (!flat_cache[f])
     {
-        if (flatpixels && flatpixels[f].data[0]) {
-            flat_cache[f] = (byte *)flatpixels[f].data[0];
+        if (flat_pixels_ready(f)) {
+            byte *src = (byte *)flatpixels[f].data[0];
+#if !defined(SATURN_WIN32) && SATURN_FLAT_FASTCOPY
+            /* 2026-11-18: flatpixels live in the zone = the RAM cart
+             * (A-bus, ~23 cycles per access); the warp-texture and flat-
+             * variant builders read flat texels one by one while the
+             * player turns. Keep a copy in the fast tier (High WRAM, else
+             * Low WRAM) for the level. */
+            if (((uint32_t)src & 0x07000000u) == 0x02000000u)
+            {
+                byte *dst = (byte *)hram_alloc(4096);
+                if (dst)
+                {
+                    D_memcpy(dst, src, 4096);
+                    src = dst;
+                }
+            }
+#endif
+            flat_cache[f] = src;
             return flat_cache[f];
         }
 
@@ -761,13 +898,21 @@ byte *Saturn_FlatData(int flatnum)
     return flat_cache[f];
 }
 
+byte *Saturn_FlatData(int flatnum)
+{
+    if (flatnum < 0 || flatnum >= numflats) return NULL;
+    int f = flattranslation[flatnum];
+    if (f < 0 || f >= numflats) f = flatnum;
+    return Saturn_FlatDataExact(f);
+}
+
 byte *Saturn_FlatDataNoLoad(int flatnum)
 {
     extern flattex_t *flatpixels;
     if (flatnum < 0 || flatnum >= numflats) return NULL;
     int f = flattranslation[flatnum];
     if (f < 0 || f >= numflats) f = flatnum;
-    if (!flat_cache[f] && flatpixels && flatpixels[f].data[0])
+    if (!flat_cache[f] && flat_pixels_ready(f))
         flat_cache[f] = (byte *)flatpixels[f].data[0];
     return flat_cache[f];
 }
@@ -806,6 +951,27 @@ byte *Saturn_SpritePatch(int s, int *w, int *h, int *lofs, int *tofs)
     *w = hd->w; *h = hd->h; *lofs = hd->lo; *tofs = hd->to;
     return sprite_raw[s];
 }
+
+/* HW_WALK2: the slave renderer's lookup - Saturn_SpritePatch for a patch
+ * already loaded (header filled, raw lump cached), else NULL (the slave then
+ * asks the master, which may load it). Read only; header and pointers are
+ * read through the cache-through alias (the master may have filled them
+ * this frame). */
+#ifndef SATURN_WIN32
+byte *Saturn_SpritePatchPeek(int s, int *w, int *h, int *lofs, int *tofs)
+{
+    if (s < 0 || s >= numsprites || !sprite_hdr) return NULL;
+    const volatile sprhdr_t *hd = (const volatile sprhdr_t *)((uintptr_t)&sprite_hdr[s] | 0x20000000u);
+    byte *p = NULL;
+    if (sprite_cache)
+        p = *(byte *const volatile *)((uintptr_t)&sprite_cache[s] | 0x20000000u);
+    if (!p && sprite_raw)
+        p = *(byte *const volatile *)((uintptr_t)&sprite_raw[s] | 0x20000000u);
+    if (!p || hd->w < 1) return NULL;
+    *w = hd->w; *h = hd->h; *lofs = hd->lo; *tofs = hd->to;
+    return p;
+}
+#endif
 
 byte *Saturn_SpriteData(int s)
 {
@@ -874,6 +1040,7 @@ byte *Saturn_SpriteDataNoLoad(int s)
     return sprite_cache[s];
 }
 
+int Saturn_SpriteTrimmed(int s) { return (sprite_trim && s >= 0 && s < numsprites) ? sprite_trim[s] : 0; }
 int Saturn_SpriteBotz(int s) { return (!sprite_botz || s < 0 || s >= numsprites) ? -1 : sprite_botz[s]; }
 int Saturn_SpriteGuard(int s) { return (!sprite_gguard || s < 0 || s >= numsprites) ? -1 : sprite_gguard[s]; }
 int Saturn_SpritePlen(int s) { return (s < 0 || s >= numsprites) ? -1 : W_LumpLength(firstsprite + s); }
@@ -908,10 +1075,21 @@ int Saturn_BakedTextures_Parse(byte *blob, unsigned fsize)
     if (blob[0] != 'M' || blob[1] != 'T' || blob[2] != 'E' || blob[3] != 'X' || (((unsigned)blob[4] << 8) | blob[5]) != 1) return 0;
     
     unsigned count = ((unsigned)blob[6] << 8) | blob[7];
+    /* cart texture arena (i_wad.c Saturn_CartArena), reset per level; the
+     * sprite pack may take what textures leave (Saturn_TexArenaFree) */
+    extern byte *Saturn_CartArena(unsigned int *size);
+    unsigned int arena_size = 0, arena_used = 0;
+    byte *arena = Saturn_CartArena(&arena_size);
+    tex_arena_used = 0;
     hram_used = hram_used_boot;
     uint32_t ge = ((uint32_t)saturn_wram_l_geom_end + 7u) & ~7u;
     if (ge > SATURN_HRAM_BASE + hram_used) hram_used = ge - SATURN_HRAM_BASE;
+    lw_mobj_reserve();
     if (tex_cache) D_memset(tex_cache, 0, numtextures * sizeof(byte *));
+    /* 2026-11-23: flats cached in the tier just reset (or in the previous
+     * level's PU_LEVEL zone) would be overwritten by this level's textures:
+     * every flat shared with an earlier level drew as noise */
+    if (flat_cache) D_memset(flat_cache, 0, numflats * sizeof(byte *));
 
     for (unsigned i = 0; i < count; i++)
     {
@@ -940,9 +1118,16 @@ int Saturn_BakedTextures_Parse(byte *blob, unsigned fsize)
             if (tex_holes) tex_holes[texnum] = (byte)holes;
 
             byte *fast_dst = (byte *)hram_alloc((int)sz);
+            unsigned int asz = (sz + 15u) & ~15u;
             if (fast_dst) {
                 D_memcpy(fast_dst, blob + ofs, sz);
                 tex_cache[texnum] = fast_dst;
+            } else if (arena && arena_used + asz <= arena_size) {
+                byte *adst = arena + arena_used;
+                arena_used += asz;
+                tex_arena_used = arena_used;
+                D_memcpy(adst, blob + ofs, sz);
+                tex_cache[texnum] = adst;
             } else {
                 byte *cart_dst = (byte *)Z_Malloc(sz, PU_LEVEL);
                 if (cart_dst) {
@@ -957,6 +1142,84 @@ int Saturn_BakedTextures_Parse(byte *blob, unsigned fsize)
     }
     saturn_tex_dirty = 1;
     return 1;
+}
+
+/* Streaming MTEX load (2026-11-20): Plan places every texture (WRAM-L, then
+ * the cart arena, then the zone) from the header + directory alone; the
+ * caller then streams the section from CD straight into those buffers and
+ * calls Finish. No staging copy of the whole section: retail E2M5 has
+ * 1.25 MB of textures, and staging + zone copies overflowed the zone.
+ * Same placement and pixel handling as Saturn_BakedTextures_Parse. */
+int Saturn_BakedTex_Plan(const byte *blob, unsigned dirbytes, unsigned fsize,
+                         saturn_tex_place_t *out, int max)
+{
+    if (!blob || dirbytes < 16) return 0;
+    if (blob[0] != 'M' || blob[1] != 'T' || blob[2] != 'E' || blob[3] != 'X' || (((unsigned)blob[4] << 8) | blob[5]) != 1) return 0;
+    unsigned count = ((unsigned)blob[6] << 8) | blob[7];
+    if (16u + count * 24u > dirbytes) return 0;
+    extern byte *Saturn_CartArena(unsigned int *size);
+    unsigned int arena_size = 0, arena_used = 0;
+    byte *arena = Saturn_CartArena(&arena_size);
+    tex_arena_used = 0;
+    hram_used = hram_used_boot;
+    uint32_t ge = ((uint32_t)saturn_wram_l_geom_end + 7u) & ~7u;
+    if (ge > SATURN_HRAM_BASE + hram_used) hram_used = ge - SATURN_HRAM_BASE;
+    lw_mobj_reserve();
+    if (tex_cache) D_memset(tex_cache, 0, numtextures * sizeof(byte *));
+    /* 2026-11-23: flats cached in the tier just reset (or in the previous
+     * level's PU_LEVEL zone) would be overwritten by this level's textures:
+     * every flat shared with an earlier level drew as noise */
+    if (flat_cache) D_memset(flat_cache, 0, numflats * sizeof(byte *));
+    int n = 0;
+    for (unsigned i = 0; i < count && n < max; i++)
+    {
+        const byte *ent = blob + 16 + i * 24;
+        unsigned int texnum = ((unsigned int)ent[0] << 8) | ent[1];
+        unsigned int w      = ((unsigned int)ent[2] << 8) | ent[3];
+        unsigned int h      = ((unsigned int)ent[4] << 8) | ent[5];
+        unsigned int holes  = ent[6];
+        unsigned int ofs    = ((unsigned int)ent[8] << 24) | ((unsigned int)ent[9] << 16) | ((unsigned int)ent[10] << 8) | (unsigned int)ent[11];
+        unsigned int sz     = ((unsigned int)ent[12] << 24) | ((unsigned int)ent[13] << 16) | ((unsigned int)ent[14] << 8) | (unsigned int)ent[15];
+        if (ent[16])
+        {
+            char name_buf[9];
+            D_memcpy(name_buf, ent + 16, 8);
+            name_buf[8] = '\0';
+            int resolved = R_CheckTextureNumForName(name_buf);
+            if (resolved < 0)
+                continue;
+            texnum = (unsigned int)resolved;
+        }
+        if (texnum >= (unsigned int)numtextures || ofs + sz > fsize || sz == 0)
+            continue;
+        textures[texnum].width  = (short)w;
+        textures[texnum].height = (short)h;
+        if (tex_holes) tex_holes[texnum] = (byte)holes;
+        byte *dst = (byte *)hram_alloc((int)sz);
+        unsigned int asz = (sz + 15u) & ~15u;
+        if (!dst && arena && arena_used + asz <= arena_size)
+        {
+            dst = arena + arena_used;
+            arena_used += asz;
+            tex_arena_used = arena_used;
+        }
+        if (!dst)
+            dst = (byte *)Z_Malloc(sz, PU_LEVEL);
+        if (!dst)
+            continue;
+        tex_cache[texnum] = dst;
+        out[n].dst = dst; out[n].ofs = ofs; out[n].sz = sz; out[n].holes = (uint8_t)holes;
+        n++;
+    }
+    return n;
+}
+
+void Saturn_BakedTex_Finish(const saturn_tex_place_t *p, int n)
+{
+    for (int i = 0; i < n; i++)
+        if (!p[i].holes)
+            ReplaceZeroPixels(p[i].dst, (int)p[i].sz);
+    saturn_tex_dirty = 1;
 }
 
 void Saturn_BakedTextures_Init(const char *lumpname)
@@ -986,13 +1249,20 @@ void Saturn_BakedTextures_Init(const char *lumpname)
     Z_Free(temp_blob);
 }
 
-int Saturn_BakedSprites_Parse(byte *blob, unsigned fsize)
+/* Two-part form (2026-11-20): bytes [0, split) of the MSPR section at
+ * blob, [split, fsize) at blob2 (the sprite pack may start in the free tail
+ * of the cart texture arena and continue in the zone). A sprite crossing
+ * the split gets its own contiguous PU_LEVEL copy. */
+int Saturn_BakedSprites_Parse2(byte *blob, unsigned split, byte *blob2, unsigned fsize)
 {
-    if (!blob || fsize <= 16) return 0;
-    if (blob[0] != 'M' || blob[1] != 'S' || blob[2] != 'P' || blob[3] != 'R' || (((unsigned)blob[4] << 8) | blob[5]) != 1) return 0;
-    
+    if (!blob || fsize <= 16 || split < 16) return 0;
+    unsigned ver = ((unsigned)blob[4] << 8) | blob[5];
+    if (blob[0] != 'M' || blob[1] != 'S' || blob[2] != 'P' || blob[3] != 'R' || (ver != 1 && ver != 2)) return 0;
+
     unsigned count = ((unsigned)blob[6] << 8) | blob[7];
+    if (16u + count * 32u > split) return 0;          /* directory must be in part 1 */
     D_memset(sprite_cache, 0, numsprites * sizeof(byte *));
+    D_memset(sprite_trim, 0, numsprites);
 
     for (unsigned i = 0; i < count; i++)
     {
@@ -1021,11 +1291,28 @@ int Saturn_BakedSprites_Parse(byte *blob, unsigned fsize)
             sprite_hdr[sidx].h  = (short)h;
             sprite_hdr[sidx].lo = lo;
             sprite_hdr[sidx].to = to;
-            sprite_cache[sidx]  = blob + ofs;
+            byte *px;
+            if (ofs + sz <= split)
+                px = blob + ofs;
+            else if (ofs >= split)
+                px = blob2 + (ofs - split);
+            else
+            {
+                px = (byte *)Z_Malloc((int)sz, PU_LEVEL);
+                D_memcpy(px, blob + ofs, split - ofs);
+                D_memcpy(px + (split - ofs), blob2, ofs + sz - split);
+            }
+            sprite_cache[sidx]  = px;
+            sprite_trim[sidx]   = (byte)(ver >= 2 && (ent[11] & 1));   /* entry flags */
         }
     }
     saturn_tex_dirty = 1;
     return 1;
+}
+
+int Saturn_BakedSprites_Parse(byte *blob, unsigned fsize)
+{
+    return Saturn_BakedSprites_Parse2(blob, fsize, blob, fsize);
 }
 
 void Saturn_BakedSprites_Init(const char *lumpname)

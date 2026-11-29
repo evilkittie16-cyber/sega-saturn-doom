@@ -94,6 +94,7 @@ volatile unsigned int saturn_init_site = 0;
  * Saturn_G_InitNew. d32xr's g_game.c (not linked) never tracked one —
  * the Jaguar WI screen was cut. */
 int saturn_leveltime = 0;
+unsigned int saturn_level_gen = 0;   /* ++ at every level load */
 
 /* 1 = the next Saturn_G_InitNew is a FRESH GAME start (pistol + 50
  * bullets via P_ResetResp); 0 = a level ADVANCE (the loadout saved by
@@ -122,6 +123,12 @@ void Saturn_G_InitNew(int skill, int episode, int map)
     {
         players[i].playerstate = PST_REBORN;
         players[i].mo = (mobj_t *)&emptymobj;   /* net consistency checks */
+        /* Per-level stats (2026-11-21): d32xr zeroes these in its (unlinked)
+         * G_DoLoadLevel; G_PlayerReborn carries them over, so without this
+         * the intermission showed the running total of all levels. */
+        players[i].killcount   = 0;
+        players[i].itemcount   = 0;
+        players[i].secretcount = 0;
         if (saturn_new_game)
             P_ResetResp(&players[i]);   /* fresh game: 100 hp, pistol, 50 */
     }
@@ -147,6 +154,7 @@ void Saturn_G_InitNew(int skill, int episode, int map)
     totalitems  = 0;
     totalsecret = 0;
     saturn_leveltime = 0;
+    saturn_level_gen++;     /* per-level caches (e.g. saturn_hw_walls.c plane punch) rebuild */
 
     /* Level setup with the correct lump name. */
     {
@@ -179,8 +187,8 @@ unsigned int saturn_pad_edges = 0;
 
 void Saturn_G_Ticker(void)
 {
-#if SATURN_BENCH
-    return;     /* benchmark tour: frozen world (saturn_bench.c) */
+#if SATURN_BENCH && !defined(BENCH_LIVE)
+    return;     /* benchmark tour: frozen world (saturn_bench.c); -DBENCH_LIVE runs it (game-logic profiles) */
 #endif
     /* r105 UI: pause + quit-to-title. d32xr's MARS P_CheckCheats only
      * handles cheats once ALREADY paused — the toggle itself is ours.
@@ -191,6 +199,7 @@ void Saturn_G_Ticker(void)
     {
         extern void Saturn_Pause_Init(void);
         extern void Saturn_Pause_Tick(int edges);
+        static int resume_mask = 0;     /* buttons held when pause closed */
         player_t *p = &players[consoleplayer];
         /* Latched presses, taken once (2026-11-16, see saturn_pad_edges):
          * fixes both the lost press on 0-tic frames and the double edge on
@@ -220,6 +229,21 @@ void Saturn_G_Ticker(void)
         else
         {
             Saturn_Pause_Tick(edges);
+            /* Resumed (2026-11-22): the button that closed the menu (A =
+             * BT_ATTACK, B = BT_USE) is still held and P_Ticker runs this
+             * same tic - it fired the weapon / pressed use (could hit an
+             * exit switch). Swallow attack/use until they are released. */
+            if (!gamepaused)
+            {
+                resume_mask = BT_ATTACK | BT_USE;
+                p->usedown = p->attackdown = true;
+            }
+        }
+        if (resume_mask)
+        {
+            resume_mask &= p->ticbuttons;       /* released -> live again */
+            p->ticbuttons    &= ~resume_mask;
+            p->oldticbuttons &= ~resume_mask;
         }
     }
 
@@ -415,8 +439,21 @@ void Saturn_WarpToLevel(int episode, int map)
 #endif
 }
 
+#if SATURN_BENCH
+/* Bench-only world freeze (strip-LOD tuning harness, 2026-11-19): poked to 1
+ * by sdbg after the hold view settles, so every captured setting renders the
+ * same world state (monsters, lights, animated textures) and frames differ
+ * only by the setting under test. */
+int saturn_freeze_world = 0;
+#endif
+
 void Saturn_P_Ticker(void)
 {
+#if SATURN_BENCH
+    /* read cache-through: sdbg's poke does not reach the SH-2 cache */
+    if (*(const volatile int *)((uintptr_t)&saturn_freeze_world | 0x20000000u))
+        return;
+#endif
     P_Ticker();
 }
 

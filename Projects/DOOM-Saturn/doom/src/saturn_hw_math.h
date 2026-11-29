@@ -651,11 +651,25 @@ static HW_NOINLINE HW_COLD_OS void HW_WallXYClamp_Slow(int *c)
         }                                                                                  \
     } while (0)
 
+/* Far entries cover dist 2048..8191 in steps of 8. 2026-11-21: beyond
+ * that the index used to WRAP (& 1023), so a point at 8192+ units got the
+ * scale of a point 4 units away (absurd projections; a BSP box corner
+ * there could be judged off-screen and cull a visible node). Clamp to
+ * the last entry instead (the far cull is 16384). The asm copies in
+ * saturn_hw_asm.s (.Lw_tlk, .Ls_dfar, .Lv_dfar, BFDIV) clamp the same. */
+HW_ALWAYS_INLINE unsigned int HW_FarLutIndex(unsigned int dist)
+{
+    unsigned int k = dist >> 3;
+    if (k > SATURN_OCLUT_FAR_ENTRIES - 1u)
+        k = SATURN_OCLUT_FAR_ENTRIES - 1u;
+    return SATURN_OCLUT_FAR_OFFSET + k;
+}
+
 HW_ALWAYS_INLINE int HW_FastDiv(fixed_t cz)
 {
     unsigned int dist = (unsigned int)cz >> FRACBITS;
     if (__builtin_expect(dist >= SATURN_OCLUT_ENTRIES, 0))
-        dist = SATURN_OCLUT_FAR_OFFSET + ((dist >> 3) & (SATURN_OCLUT_FAR_ENTRIES - 1u));
+        dist = HW_FarLutIndex(dist);
     return (int)saturn_master_oclut[dist];
 }
 
@@ -663,7 +677,7 @@ HW_ALWAYS_INLINE int HW_SlaveFastDiv(fixed_t cz)
 {
     unsigned int dist = (unsigned int)cz >> FRACBITS;
     if (__builtin_expect(dist >= SATURN_OCLUT_ENTRIES, 0))
-        dist = SATURN_OCLUT_FAR_OFFSET + ((dist >> 3) & (SATURN_OCLUT_FAR_ENTRIES - 1u));
+        dist = HW_FarLutIndex(dist);
     return (int)SATURN_OCLUT[dist];
 }
 
@@ -796,13 +810,22 @@ HW_ALWAYS_INLINE int HW_FastLightRow(int lightlevel, int dist)
     return (int)HW_WallLightLevel(lightlevel, dist);
 }
 
-/* Fast emitter for VDP1 user clip area commands (CMD_USERCLIP = 0x0008). */
+/* Fast emitter for VDP1 user clip area commands (CMD_USERCLIP = 0x0008).
+ * HW_WALK2 split frames: the window stays inside this walker's columns
+ * [hw_w_x0, hw_w_x1) (the full view otherwise: no change); a window with
+ * nothing left goes off screen (x 400, beyond the displayed 352). */
 static HW_NOINLINE HW_COLD_OS void HW_EmitUserClip(int x0, int y0, int x1, int y1)
 {
     uint16_t cnt = saturn_cmd_m_count;
     if (cnt < CMDBUF_M_CAP)
     {
         int x_offset = (HW_MAX_SCREEN_W - saturn_view_w) >> 1;
+        if (x0 < hw_w_x0)
+            x0 = hw_w_x0;
+        if (x1 > hw_w_x1 - 1)
+            x1 = hw_w_x1 - 1;
+        if (x1 < x0)
+            x0 = x1 = 400 - x_offset;
         x0 += x_offset;
         x1 += x_offset;
         aliased_uint32_t *cmd32 = (aliased_uint32_t *)&saturn_cmd_m[cnt];

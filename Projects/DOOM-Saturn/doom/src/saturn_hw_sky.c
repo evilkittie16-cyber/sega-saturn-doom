@@ -230,7 +230,14 @@ __attribute__((optimize("Os")))
 #endif
 void Saturn_HW_RenderInit(void)
 {
+    hw_sec_nb_first = NULL;     /* previous level's PU_LEVEL lists are gone */
+    hw_sec_nb = NULL;
+    hw_sec_dz_top = NULL;
     Saturn_CmdBuf_Init();
+#if HW_WALK2 && !defined(SATURN_WIN32)
+    hw_w2_init();               /* the slave renderer copy's buffers */
+    hw_w2_inited = 1;
+#endif
     Saturn_Vdp1_ClearPages();
 
     int s;
@@ -403,42 +410,50 @@ void Saturn_HW_RenderInit(void)
     hw_last_sky_angle = 0xFFFFFFFFu;
     hw_last_sky_cy    = -1;
 
-    /* New level: reset VDP1 arena pages and preload all level flats (and animated frames) to both pages */
+    /* New level: reset VDP1 arena pages and preload the level's most used
+     * flats (animated flats with all their frames) as permanent pyramids.
+     * Capped (2026-11-23): preloading every flat took 283 KB of the 448 KB
+     * texture arena in retail E2M2 (52 flats); the 170 KB left could not
+     * hold one view's walls + sprites, so the cache evicted and re-uploaded
+     * ~180 KB every frame (4 FPS, stale-SRCA noise on floors). The rest
+     * upload on first use into the evictable arena. */
+#ifndef HW_FLAT_PRELOAD_MAX
+#define HW_FLAT_PRELOAD_MAX 28      /* pyramids of 5440 B: ~150 KB */
+#endif
     Saturn_Vdp1_ClearPages();
-    for (s = 0; s < numsectors; s++)
     {
-        if (sectors[s].floorpic >= 0)
+        uint16_t cnt[256];
+        const int nf = numflats < 256 ? (int)numflats : 256;
+        int left = HW_FLAT_PRELOAD_MAX;
+        const anim_t *a;
+        D_memset(cnt, 0, sizeof(cnt));
+        for (s = 0; s < numsectors; s++)
         {
-            Saturn_Vdp1_PreloadFlat(sectors[s].floorpic);
-            if (anims && lastanim)
-            {
-                const anim_t *a;
-                for (a = anims; a < lastanim; a++)
-                {
-                    if (!a->istexture && sectors[s].floorpic >= a->basepic && sectors[s].floorpic <= a->picnum)
-                    {
-                        int p;
-                        for (p = a->basepic; p <= a->picnum; p++)
-                            Saturn_Vdp1_PreloadFlat(p);
-                    }
-                }
-            }
+            if ((unsigned)sectors[s].floorpic < (unsigned)nf)
+                cnt[sectors[s].floorpic]++;
+            if ((unsigned)sectors[s].ceilingpic < (unsigned)nf)
+                cnt[sectors[s].ceilingpic]++;
         }
-        if (sectors[s].ceilingpic != -1)
+        while (left > 0)
         {
-            Saturn_Vdp1_PreloadFlat(sectors[s].ceilingpic);
-            if (anims && lastanim)
-            {
-                const anim_t *a;
-                for (a = anims; a < lastanim; a++)
+            int f, best = 0, lo, hi;
+            for (f = 1; f < nf; f++)
+                if (cnt[f] > cnt[best])
+                    best = f;
+            if (!cnt[best])
+                break;
+            lo = hi = best;                 /* an animated flat brings its whole cycle */
+            for (a = anims; anims && a < lastanim; a++)
+                if (!a->istexture && best >= a->basepic && best <= a->picnum)
                 {
-                    if (!a->istexture && sectors[s].ceilingpic >= a->basepic && sectors[s].ceilingpic <= a->picnum)
-                    {
-                        int p;
-                        for (p = a->basepic; p <= a->picnum; p++)
-                            Saturn_Vdp1_PreloadFlat(p);
-                    }
+                    lo = a->basepic;
+                    hi = a->picnum < nf ? a->picnum : nf - 1;
                 }
+            for (f = lo; f <= hi; f++)
+            {
+                Saturn_Vdp1_PreloadFlat(f);
+                cnt[f] = 0;
+                left--;
             }
         }
     }
@@ -454,11 +469,21 @@ void Saturn_HW_RenderInit(void)
     HW_APERTURE->last_pvs_ssec = NULL;
     HW_APERTURE->last_pvs_numnodes = 0;
     HW_APERTURE->dirty_words = 0xFFFFFFFFu;
-    if (numsubsectors > 0 && numsubsectors <= HW_MAX_AP_SUBSECTORS &&
+    HW_SubFlatInfoEnsure();
+    if (numsubsectors > HW_MAX_SUBSECTORS)
+    {
+        /* The per-subsector init below is skipped: the baked .WL tables
+         * would keep raw disc values in their runtime fields (portal
+         * ranges, max_bsec, backface skip counts) -> wrong culling and
+         * missing walls (or out-of-range reads). No walls is the safe
+         * failure; Doom 1 maps stay under the cap. */
+        saturn_baked_walls_active = 0;
+    }
+    if (numsubsectors > 0 && numsubsectors <= HW_MAX_SUBSECTORS &&
         segs && lines && sides && sectors && vertexes)
     {
-        uint8_t sec_can_move[256];
-        for (int s = 0; s < 256; s++)
+        uint8_t sec_can_move[HW_MAX_AP_SECTORS];
+        for (int s = 0; s < HW_MAX_AP_SECTORS; s++)
             sec_can_move[s] = (s < numsectors && (P_GetSectorTag(&sectors[s]) != 0 || sectors[s].specialdata != 0)) ? 1u : 0u;
         for (int l = 0; l < numlines; l++)
         {
@@ -470,10 +495,33 @@ void Saturn_HW_RenderInit(void)
                     if ((unsigned)sn < (unsigned)numsides)
                     {
                         int sec = sides[sn].sector;
-                        if ((unsigned)sec < 256u)
+                        if ((unsigned)sec < (unsigned)HW_MAX_AP_SECTORS)
                             sec_can_move[sec] = 1u;
                     }
                 }
+            }
+        }
+        /* Donuts (special 9): EV_DoDonut raises the ring around each tagged
+         * sector - untagged, no special, usually another floorpic. Mark
+         * every two-sided neighbour of a donut-tagged sector. */
+        for (int l = 0; l < numlines; l++)
+        {
+            if (lines[l].special != 9)
+                continue;
+            int dtag = P_GetLineTag(&lines[l]);
+            for (int m = 0; m < numlines; m++)
+            {
+                int sn0 = lines[m].sidenum[0], sn1 = lines[m].sidenum[1];
+                if ((unsigned)sn0 >= (unsigned)numsides || (unsigned)sn1 >= (unsigned)numsides)
+                    continue;
+                int s0 = sides[sn0].sector, s1 = sides[sn1].sector;
+                if ((unsigned)s0 >= (unsigned)HW_MAX_AP_SECTORS || (unsigned)s1 >= (unsigned)HW_MAX_AP_SECTORS ||
+                    s0 >= numsectors || s1 >= numsectors)
+                    continue;
+                if (P_GetSectorTag(&sectors[s0]) == dtag)
+                    sec_can_move[s1] = 1u;
+                if (P_GetSectorTag(&sectors[s1]) == dtag)
+                    sec_can_move[s0] = 1u;
             }
         }
         /* Propagate along same-floorpic 2-sided lines to cover untagged EV_BuildStairs steps */
@@ -486,7 +534,7 @@ void Saturn_HW_RenderInit(void)
                 if ((unsigned)sn0 < (unsigned)numsides && (unsigned)sn1 < (unsigned)numsides)
                 {
                     int s0 = sides[sn0].sector, s1 = sides[sn1].sector;
-                    if ((unsigned)s0 < 256u && (unsigned)s1 < 256u &&
+                    if ((unsigned)s0 < (unsigned)HW_MAX_AP_SECTORS && (unsigned)s1 < (unsigned)HW_MAX_AP_SECTORS &&
                         (sec_can_move[s0] ^ sec_can_move[s1]) &&
                         sectors[s0].floorpic == sectors[s1].floorpic)
                     {
@@ -497,6 +545,78 @@ void Saturn_HW_RenderInit(void)
             }
             if (!changed)
                 break;
+        }
+        /* HW_BuildSecContentTop: highest drawable point per sector */
+        if (!hw_sec_ztop)
+        {
+            extern byte *I_AllocHigh(int length);
+            byte *mem = I_AllocHigh(HW_MAX_AP_SECTORS * (int)(sizeof(int16_t) + sizeof(int32_t)));
+            if (mem)
+            {
+                hw_sec_dz_mem = (int32_t *)mem;
+                hw_sec_ztop = (int16_t *)(mem + HW_MAX_AP_SECTORS * sizeof(int32_t));
+            }
+        }
+        /* Static part only: HW_SEC_ZTOP_CEIL for sectors with a one-sided or
+         * masked wall (always reach the ceiling), else 0 plus the list of
+         * two-sided neighbours (PU_LEVEL); the top itself is evaluated per
+         * frame from the current heights (saturn_hw_render.c), so lifts,
+         * doors and stairs need no special case. */
+        if (hw_sec_ztop)
+        {
+            int n_sec = (numsectors < HW_MAX_AP_SECTORS) ? numsectors : HW_MAX_AP_SECTORS;
+            uint16_t *first = (uint16_t *)Z_Malloc((HW_MAX_AP_SECTORS + 1) * (int)sizeof(uint16_t), PU_LEVEL);
+            for (int s = 0; s <= HW_MAX_AP_SECTORS; s++)
+                first[s] = 0;
+            for (int s = 0; s < HW_MAX_AP_SECTORS; s++)
+                hw_sec_ztop[s] = (s < n_sec) ? 0 : (int16_t)HW_SEC_ZTOP_CEIL;
+            /* pass 0 counts, pass 1 fills */
+            uint16_t *nb = NULL;    /* sector numbers can exceed 255 (E2M7: 323) */
+            for (int pass = 0; pass < 2; pass++)
+            {
+                uint16_t fill[1];   /* unused in pass 0 */
+                (void)fill;
+                for (int l = 0; l < numlines; l++)
+                {
+                    for (int side = 0; side < 2; side++)
+                    {
+                        int sn = lines[l].sidenum[side];
+                        if ((unsigned)sn >= (unsigned)numsides)
+                            continue;
+                        int f = sides[sn].sector;
+                        if ((unsigned)f >= (unsigned)n_sec)
+                            continue;
+                        int on = lines[l].sidenum[side ^ 1];
+                        int b = ((unsigned)on < (unsigned)numsides) ? sides[on].sector : -1;
+                        if (pass == 0)
+                        {
+                            if (b < 0 || (unsigned)b >= (unsigned)n_sec || sides[sn].midtexture)
+                                hw_sec_ztop[f] = (int16_t)HW_SEC_ZTOP_CEIL;
+                            else
+                                first[f + 1]++;
+                        }
+                        else if (b >= 0 && (unsigned)b < (unsigned)n_sec && !sides[sn].midtexture)
+                        {
+                            nb[first[f]++] = (uint16_t)b;
+                        }
+                    }
+                }
+                if (pass == 0)
+                {
+                    for (int s = 0; s < HW_MAX_AP_SECTORS; s++)
+                        first[s + 1] = (uint16_t)(first[s + 1] + first[s]);
+                    nb = (uint16_t *)Z_Malloc((first[HW_MAX_AP_SECTORS] + 2) * (int)sizeof(uint16_t), PU_LEVEL);
+                }
+            }
+            /* pass 1 advanced first[s] to the end of list s: shift back */
+            for (int s = HW_MAX_AP_SECTORS; s > 0; s--)
+                first[s] = first[s - 1];
+            first[0] = 0;
+            hw_sec_nb_first = first;
+            hw_sec_nb = nb;
+            for (int s = 0; s < HW_MAX_AP_SECTORS; s++)
+                hw_sec_dz_mem[s] = 0x7FFFFFFF;      /* filled per frame before any use */
+            hw_sec_dz_top = hw_sec_dz_mem;
         }
         hw_portal_seg_t *portal_segs = HW_PORTAL_SEGS;
         int p_total = 0;
@@ -746,7 +866,7 @@ void Saturn_HW_RenderInit(void)
 
                     /* 3b. Prune permanently zero-height static 2-sided segs whose portal aperture
                      *     is already recorded by another seg in the subsector. */
-                    if ((unsigned)fsec_idx < 256u && !sec_can_move[fsec_idx])
+                    if ((unsigned)fsec_idx < (unsigned)HW_MAX_AP_SECTORS && !sec_can_move[fsec_idx])
                     {
                         int is_fsky = ((int16_t)sectors[fsec_idx].ceilingpic == -1);
                         fixed_t f_floor = sectors[fsec_idx].floorheight;
@@ -758,7 +878,7 @@ void Saturn_HW_RenderInit(void)
                             uint8_t fl = s.flags & (uint8_t)~SEG_FLAG_PORTAL_DONE;
                             int bsec_idx = s.back_sec_idx;
                             if (!(fl & (SEG_FLAG_SOLID | SEG_FLAG_MID)) &&
-                                (unsigned)bsec_idx < 256u && !sec_can_move[bsec_idx])
+                                (unsigned)bsec_idx < (unsigned)HW_MAX_AP_SECTORS && !sec_can_move[bsec_idx])
                             {
                                 fixed_t b_floor = sectors[bsec_idx].floorheight;
                                 fixed_t b_ceil  = sectors[bsec_idx].ceilingheight;
@@ -813,7 +933,7 @@ void Saturn_HW_RenderInit(void)
                         baked_seg_t s = segs_base[i];
                         uint8_t fl = s.flags & (uint8_t)~(SEG_FLAG_PORTAL_DONE | SEG_FLAG_STATIC);
                         if (!(s.flags & SEG_FLAG_STATIC) &&
-                            (unsigned)fsec_idx < 256u && !sec_can_move[fsec_idx] &&
+                            (unsigned)fsec_idx < (unsigned)HW_MAX_AP_SECTORS && !sec_can_move[fsec_idx] &&
                             s.tex_64 > 0)
                         {
                             int th = Saturn_TexHeight(s.tex_64);
@@ -845,7 +965,7 @@ void Saturn_HW_RenderInit(void)
                                 else if (!(fl & SEG_FLAG_MID))
                                 {
                                     int bsec_idx = s.back_sec_idx;
-                                    if ((unsigned)bsec_idx < 256u && !sec_can_move[bsec_idx])
+                                    if ((unsigned)bsec_idx < (unsigned)HW_MAX_AP_SECTORS && !sec_can_move[bsec_idx])
                                     {
                                         fixed_t b_ceil  = sectors[bsec_idx].ceilingheight;
                                         fixed_t b_floor = sectors[bsec_idx].floorheight;
@@ -984,8 +1104,10 @@ void Saturn_HW_RenderInit(void)
     /* Expand BSP node bboxes so subsector flats are never culled prematurely */
     Saturn_ExpandNodeBBoxesWithFlats();
 
-    /* VDP2 RBG0 ground plane deactivated: large outdoor sectors render via Large LOD VDP1 quads */
-    saturn_vdp2_plane_active = 0;
+    /* VDP2 RBG0 ground plane: this level's dominant static floor group, if
+     * any (saturn_vdp2_plane.c; HW_VDP2_PLANE_TEST=2 shows the alignment
+     * checker texture instead of the flat). */
+    Saturn_VDP2_Plane_SelectForLevel();
 }
 
 void Saturn_HW_ForceSkyRepaint(void)
@@ -1067,7 +1189,12 @@ int Saturn_HW_SkyLowerY(void)
 }
 int Saturn_HW_SkyLowerMode(void)
 {
-    return hw_is_sky ? 1 : 0;
+    /* 2026-11-23: while adaptive detail cuts the far plane, far floors are
+     * missing and the sky would show through the ground below the horizon
+     * (retail E3M8 courtyard: a "floating" castle); black there reads as
+     * distance darkness instead */
+    extern int saturn_hw_detail_level;
+    return (hw_is_sky && saturn_hw_detail_level == 0) ? 1 : 0;
 }
 
 /* Write the sky panorama into NBG0 page rows y0..view_h-1 (512 bytes each).

@@ -1083,7 +1083,7 @@ void Saturn_HUD_Draw(void)
 
             if (saturn_show_perf)
             {
-                char dbg[128];
+                char dbg[160];   /* every field at its clamp reaches 128 + NUL */
                 int dn = 0;
 
                 dn = hud_tiny_tag(dbg, dn, 'R', pf_ms[1]);
@@ -1208,6 +1208,12 @@ void Saturn_HUD_Draw(void)
                         dbg[dn++] = ' ';
                         dn = hud_tiny_tag(dbg, dn, 'W', (int)(saturn_v1m_watchdog & 0xFFFFu));
                     }
+                    {
+                        /* L: adaptive detail level (saturn_hw_render.c; 0 = full detail) */
+                        extern int saturn_hw_detail_level;
+                        dbg[dn++] = ' ';
+                        dn = hud_tiny_tag(dbg, dn, 'L', saturn_hw_detail_level);
+                    }
                     (void)pf_ring_depth;
                     (void)saturn_prof_hitch_comp;
                     (void)saturn_prof_hitch_bg; (void)saturn_prof_hitch_slv; (void)saturn_prof_hitch_cull;
@@ -1217,13 +1223,14 @@ void Saturn_HUD_Draw(void)
                     if (p && p->mo)
                     {
                         extern int saturn_map;
+                        extern int saturn_episode;
                         int map_x = (int)(p->mo->x >> FRACBITS);
                         int map_y = (int)(p->mo->y >> FRACBITS);
                         int map_z = (int)(p->mo->z >> FRACBITS);
                         int map_a = (int)(((unsigned int)(p->mo->angle >> 20) * 360u) >> 12);
                         dbg[dn++] = ' ';
                         dbg[dn++] = 'E';
-                        dbg[dn++] = '1';
+                        dbg[dn++] = (char)('0' + ((saturn_episode >= 1 && saturn_episode <= 9) ? saturn_episode : 1));
                         dn = hud_tiny_tag(dbg, dn, 'M', saturn_map);
                         dbg[dn++] = ' ';
                         dn = hud_tiny_signed_tag(dbg, dn, 'X', map_x);
@@ -1237,6 +1244,36 @@ void Saturn_HUD_Draw(void)
                     dbg[dn] = 0;
                     hud_tiny(8, dbg_y + 8, 304, dbg);
                 }
+#ifndef SATURN_WIN32
+                /* Row 3 (2026-11-25): cart fill. X SAROO XRAM state (0 none,
+                 * 1 in use, 31-40 failed check), L lumps resident / queued,
+                 * K KB resident, N level loads, T vblanks the last load
+                 * spent in the blocking drain / in the XRAM fill slice. */
+                if (dbg_y + 16 + 6 <= 224)
+                {
+                    extern int  saturn_cart_xram_state;
+                    extern void Saturn_FillStats(int *, int *, int *, int *, int *, int *);
+                    int f_done, f_tot, f_kb, f_loads, f_blk, f_slc;
+
+                    Saturn_FillStats(&f_done, &f_tot, &f_kb, &f_loads, &f_blk, &f_slc);
+                    dn = 0;
+                    dn = hud_tiny_tag(dbg, dn, 'X', saturn_cart_xram_state);
+                    dbg[dn++] = ' ';
+                    dn = hud_tiny_tag(dbg, dn, 'L', f_done);
+                    dbg[dn++] = '/';
+                    dn = hud_tiny_num(dbg, dn, f_tot);
+                    dbg[dn++] = ' ';
+                    dn = hud_tiny_tag(dbg, dn, 'K', f_kb);
+                    dbg[dn++] = ' ';
+                    dn = hud_tiny_tag(dbg, dn, 'N', f_loads);
+                    dbg[dn++] = ' ';
+                    dn = hud_tiny_tag(dbg, dn, 'T', f_blk);
+                    dbg[dn++] = '/';
+                    dn = hud_tiny_num(dbg, dn, f_slc);
+                    dbg[dn] = 0;
+                    hud_tiny(8, dbg_y + 16, 120, dbg);
+                }
+#endif
             }
         }
     }

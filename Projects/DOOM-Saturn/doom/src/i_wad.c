@@ -194,8 +194,10 @@ static int saturn_fill_boot_mode = 0;
 #define CART_INIT_ADDR     ((volatile unsigned short *)0x257EFFFE)
 #define A_BUS_SET_REG      ((volatile unsigned long  *)0x25FE00B0)
 #define A_BUS_REF_REG      ((volatile unsigned long  *)0x25FE00B8)
-#define CART_RAM_BASE      0x42400000UL   /* cache-through mirror of 0x22400000 */
-#define CART_RAM_CACHED    0x22400000UL   /* cached mirror (CPU-only data) */
+/* 0x22400000 is the SH-2 CACHE-THROUGH address of the cart (0x2xxxxxxx);
+ * the cached view is 0x02400000. There is no cart mirror at 0x42400000:
+ * 0x4xxxxxxx is the SH-2 associative purge area. (Was CART_RAM_CACHED.) */
+#define CART_RAM_UNC       0x22400000UL
 #define CART_RAM_SIZE_4M   (4UL * 1024UL * 1024UL)
 
 /* HOT lump bodies are capped to the first 2 MB of the cart. The Z zone
@@ -204,6 +206,28 @@ static int saturn_fill_boot_mode = 0;
 #define CART_HOT_CAP       0x00200000UL
 #define CART_ZONE_OFF      0x00200000UL
 #define CART_ZONE_SIZE     0x00200000UL
+
+/* r69 1008 KB fill clamp: off since 2026-11-25 (see Saturn_CartInit). */
+#ifndef SATURN_CART_CLAMP_1MB
+#define SATURN_CART_CLAMP_1MB 0
+#endif
+
+/* SAROO XRAM (2026-11-25): a SAROO in RAM-cart mode maps 8 MB more SDRAM
+ * right above the 4 MB cart, 0x22800000-0x22FFFFFF = cart offsets 4..12 MB,
+ * so every cart_base_ptr + offset access reaches it unchanged. Hardware-
+ * verified by RAMCART-Stress 1.3 test 11 (Sega timing, CD load on). The
+ * SAROO's own RAM (firmware, saves) is 0x22000000-0x223FFFFF, BELOW the
+ * cart base: nothing here ever addresses it. When XRAM is found and
+ * verified, the whole WAD is placed there (all lumps HOT, filled in the
+ * background) and the fill queue lives there too. -DSATURN_CART_XRAM=0
+ * turns detection off. */
+#ifndef SATURN_CART_XRAM
+#define SATURN_CART_XRAM 1
+#endif
+#define SAROO_ID_ADDR      ((volatile unsigned short *)0x25807000)
+#define SAROO_ID_WORD      0x5253u
+#define CART_XRAM_OFF      CART_RAM_SIZE_4M          /* cart base + 4 MB */
+#define CART_XRAM_SIZE     (8UL * 1024UL * 1024UL)
 
 /* COLD lumps get their on-disc offset biased with the top bit so the
  * dispatch shims can tell "cart-resident" from "CD-stream" without
@@ -331,13 +355,21 @@ static unsigned int   cart_real_bytes  = 0;  /* r69: pre-clamp size â€” the
                                               * must not shrink with the
                                               * fill clamp */
 static int            cart_initialized = 0;
+static unsigned int   cart_xram_bytes  = 0;  /* verified SAROO XRAM above the
+                                              * 4 MB cart (0 = none) */
+
+/* SAROO XRAM probe result for the boot report: 0 = not a SAROO (or not
+ * eligible: no verified 4 MB cart, or detection built off), 1 = 8 MB in
+ * use, 31-40 = a SAROO whose XRAM failed a check (not used), see
+ * cart_xram_probe. */
+int            saturn_cart_xram_state = 0;
 
 /* Boot-probe results, reported on the boot screen by main.c. */
 unsigned char  saturn_cart_id_seen = 0;
 int            saturn_cart_rw_ok   = 0;
 unsigned int   saturn_cart_size    = 0;
 int            saturn_cart_rw_point = 0;   /* 0 = passed; failure codes 1-9, see Saturn_CartInit */
-unsigned int   saturn_cart_base_addr = 0;  /* mirror the cart actually answers on (0x22400000 or 0x42400000) */
+unsigned int   saturn_cart_base_addr = 0;  /* 0x22400000 when the cart answered, 0 otherwise */
 int            saturn_cart_probe_failed = 0; /* cart seen on the bus but not writable â€” CD-stream mode */
 
 /* Heap-allocated IWAD header + directory used when cart is absent.
@@ -394,10 +426,39 @@ typedef struct {
  * demotes surplus lumps to COLD (CD streaming), which is correct, only
  * slower on their first access. 768 entries accommodates all ~722 hot lumps
  * under SATURN_CART_REC_OFF while saving 4KB of BSS. */
-#define SATURN_FILL_QUEUE_MAX  768
-static saturn_fill_t saturn_fill_queue[SATURN_FILL_QUEUE_MAX];
+#define SATURN_FILL_QUEUE_MAX  640   /* 2026-11-20: 768 -> 640 (2 KB BSS for the
+                                      * streaming MTEX loader); flats now come
+                                      * first in pass 1, the cut entries are raw
+                                      * patches/sprites the baked packs replace */
+static saturn_fill_t  saturn_fill_queue_bss[SATURN_FILL_QUEUE_MAX];
+/* The live queue: the BSS array above, or (SAROO XRAM) one entry per lump
+ * at the start of XRAM - a whole-WAD queue (2308 entries = 36 KB) does not
+ * fit the BSS. Cart memory is cache-through, so no coherency question. */
+static saturn_fill_t *saturn_fill_queue = saturn_fill_queue_bss;
+static int            saturn_fill_max   = SATURN_FILL_QUEUE_MAX;
 static int           saturn_fill_head = 0;
 static int           saturn_fill_count = 0;
+/* Entries the blocking level-load drain (saturn_iwad_fill_drain_all) waits
+ * for: the whole queue, except with SAROO XRAM, where only the first
+ * XRAM_BLOCK_BYTES of placements (the same priority order and about the
+ * same amount the 4 MB cart blocks on, so the first load takes no longer)
+ * - the rest of the WAD fills in the background during play instead of a
+ * 15-60 s load screen. */
+static int           saturn_fill_block_count = 0;
+/* SAROO XRAM: queue entries of passes 0-2 (flats, wall patches, sprites +
+ * the critical lumps): the level-load drain finishes these whatever the
+ * time, so nothing the renderer reads streams from CD mid-frame (it used to
+ * take 4+ level loads at 5 s each; the last wall patches came in as 100+ ms
+ * cold reads in play - user's E4M9 photo 2026-11-27, HUD Z12/9/0/0/1). */
+static int           saturn_fill_need_count = 0;
+#define XRAM_BLOCK_BYTES (SATURN_CART_REC_OFF - IWAD_DIR_BYTES)
+/* HUD fill readout (2026-11-25, Saturn_FillStats): first hot-region
+ * offset, level loads seen, and the vblanks the last load spent in the
+ * blocking drain and in the XRAM slice. */
+static unsigned int  saturn_fill_hot_start  = 0;
+static int           saturn_fill_loads      = 0;
+static int           saturn_fill_block_vbls = 0;
+static int           saturn_fill_slice_vbls = 0;
 static int           saturn_fill_active = 0;
 
 /* Partial-copy cursor for the head fill entry: the drain reads at most
@@ -497,30 +558,129 @@ static int probe_cart_mirror(unsigned long base, unsigned int size)
     return 0;
 }
 
-/* Probe + init the extended-RAM cart. Returns 1 if a cart is present
- * and initialized, 0 otherwise. Public and idempotent â€” main.c calls
- * it for the boot report, then I_WadBase relies on the cached result.
+/* 2026-11-24: does the word at base+off land on the same RAM as base+0?
+ * A smaller cart repeats its RAM higher up, and a mirrored word answers a
+ * write/verify like real RAM, so "the last word answers" alone cannot
+ * tell a 1 MB cart reporting the 4 MB id from a real 4 MB one. Writes a
+ * marker at +0, a different value at +off, checks the marker survived;
+ * both words are restored (+0 last, so it wins if they alias). */
+static int cart_aliases(unsigned long base, unsigned int off)
+{
+    volatile unsigned short *z = (volatile unsigned short *)base;
+    volatile unsigned short *p = (volatile unsigned short *)(base + off);
+    unsigned short z0 = *z;
+    unsigned short p0 = *p;
+    int alias;
+
+    *z = 0x1234;
+    *p = 0xEDCB;
+    alias = (*z != 0x1234);
+    *p = p0;
+    *z = z0;
+    return alias;
+}
+
+/* Probe + init the extended-RAM cart. Returns 1 if a usable cart is
+ * present, 0 otherwise (no cart, an unknown ID, or a failed check: then
+ * saturn_cart_probe_failed / saturn_cart_rw_point say why). Runs once;
+ * main.c calls it for the boot report, I_WadBase reuses the result.
  *
- * The strict probe would read `*0x24FFFFFF` and expect 0x5C (4 MB) or
- * 0x5A (1 MB). Some emulators with non-stock BIOSes may report a
- * different probe byte or return 0xFF for "no cart mapped." To stay
- * compatible, we accept any non-zero byte that isn't an obvious "no
- * hardware" sentinel (0xFF) and assume a 4 MB cart in that case. A
- * false positive would crash on the first cart write, which surfaces
- * immediately instead of hiding as a black screen; the no-cart
- * fallback in I_WadBase handles the real absence cleanly.
- *
- * The three-point write/verify (start/middle/last word) mirrors
- * ram_test.c. Its result is recorded in saturn_cart_rw_ok but does
- * NOT fail the init â€” on tolerant emulators a verify hiccup at one
- * probe point shouldn't demote the whole cart. */
+ * Only Sega DRAM cart IDs are driven (0x5C 4 MB; 0x5A/0x1A/0xDA 1 MB);
+ * anything else (a Saroo without a RAM cart answers 0x06) is no cart.
+ * Checks, each fatal (CD-stream mode): 16-bit and 32-bit write/verify at
+ * start/middle/end (point codes 1-3, 7-9); a 512K..2M size march that
+ * clamps the size to the last step that answers (10-12) or where the RAM
+ * starts to mirror (20-22, the cart stays in use at that size). */
+/* The cart was detected but failed a write/verify: run without it
+ * (CD-stream mode). I_WadBase dispatches on cart_initialized, so every
+ * cart field is cleared with it - a set flag with a NULL cart_base_ptr
+ * would write through NULL. `point` is the failure code for the boot
+ * report (saturn_cart_rw_point). Always returns 0. */
+static int cart_demote(int point)
+{
+    cart_base_ptr            = NULL;
+    saturn_cart_base_addr    = 0;
+    cart_total_bytes         = 0;
+    cart_real_bytes          = 0;
+    saturn_cart_size         = 0;
+    saturn_cart_rw_point     = point;
+    saturn_cart_rw_ok        = 0;
+    saturn_cart_probe_failed = 1;
+    cart_initialized         = 0;
+    return 0;
+}
+
+/* RAMCART-Test's quick_probe(): does the RAM at `base` answer with no
+ * register write? Two different words are written before either is read
+ * back, so the value left floating on the bus by the last write cannot
+ * pass for a good read. */
+static int cart_quick_probe(unsigned long base)
+{
+    volatile unsigned short *a = (volatile unsigned short *)base;
+    volatile unsigned short *b = (volatile unsigned short *)(base + 0x1000UL);
+    int ok;
+
+    *a = 0x5AA5;
+    *b = 0xA55A;
+    ok = (*a == 0x5AA5 && *b == 0xA55A);
+    *a = 0xC33C;
+    *b = 0x3CC3;
+    return (ok && *a == 0xC33C && *b == 0x3CC3);
+}
+
+/* SAROO XRAM probe (2026-11-25). Only called for a 4 MB cart (id 0x5C)
+ * that the size march verified in full AND that answered with no setup
+ * write (the SAROO does; an Action Replay needs the setup), so the CS2 ID
+ * read below never runs on a cart that is plainly not a SAROO. Mirrors
+ * RAMCART-Stress 1.3: the ID word, then write/verify and alias checks.
+ * Returns the saturn_cart_xram_state value: 0 = no SAROO ID, 1 = usable,
+ * 31-33 = 16-bit write/verify failed at start/middle/end, 34-36 = the
+ * same for 32-bit, 37 = XRAM is a copy of the 4 MB cart, 38-40 = XRAM
+ * repeats at 1/2/4 MB (smaller than 8 MB). Every probe restores what it
+ * wrote. Never touches 0x22000000-0x223FFFFF (the SAROO's own RAM). */
+static int cart_xram_probe(void)
+{
+    static const unsigned int steps[3] = {
+        1024u * 1024u, 2048u * 1024u, 4096u * 1024u
+    };
+    unsigned long x = saturn_cart_base_addr + CART_XRAM_OFF;
+    int           p, si;
+
+    if (*SAROO_ID_ADDR != SAROO_ID_WORD)
+        return 0;
+    p = probe_cart_mirror(x, (unsigned int)CART_XRAM_SIZE);
+    if (p)
+        return 30 + p;
+    if (!probe_cart_long((volatile unsigned long *)(x + 0u), 0xDEADBEEFUL))
+        return 34;
+    if (!probe_cart_long((volatile unsigned long *)(x + (CART_XRAM_SIZE >> 1)), 0xCAFEBABEUL))
+        return 35;
+    if (!probe_cart_long((volatile unsigned long *)(x + CART_XRAM_SIZE - 4u), 0x12345678UL))
+        return 36;
+    if (cart_aliases(saturn_cart_base_addr, (unsigned int)CART_XRAM_OFF))
+        return 37;
+    for (si = 0; si < 3; si++)
+        if (cart_aliases(x, steps[si]))
+            return 38 + si;
+    return 1;
+}
+
 int Saturn_CartInit(void)
 {
+    /* 2026-11-23: the probe runs ONCE. Only success used to be remembered
+     * (cart_initialized), so after a failed probe every later call (main.c
+     * boot report, then I_WadBase) wrote the init registers and the probe
+     * patterns to the cart all over again. */
+    static int    cart_probed = 0;
     unsigned char cart_id;
     unsigned int  size;
+    int           cart_setup_written = 0;   /* the 0x257EFFFE/ASR0 setup ran */
 
     if (cart_initialized)
         return 1;
+    if (cart_probed)
+        return 0;
+    cart_probed = 1;
 
     /* A-Bus 16-bit alignment: read 16-bit word at even boundary 0x24FFFFFE and mask low byte */
     cart_id = (unsigned char)(*CART_ID_ADDR_16 & 0x00FF);
@@ -552,8 +712,16 @@ int Saturn_CartInit(void)
      * inside its 1 MB branch too. Writing CART_INIT (0x257EFFFE=1)
      * unconditionally coincided with CART-4MB-RW-FAIL-1 on real
      * hardware; this now mirrors the proven sequence exactly. */
-    if (cart_id == CART_ID_BYTE_1M || cart_id == 0x1A || cart_id == 0xDA)
+    /* 2026-11-24: same sequence as RAMCART-Test (detect_cart, AUTO mode),
+     * which passes on the Saroo and the Action Replay Pro on real
+     * hardware. 1 MB ids: always set up (as above). 4 MB id 0x5C: first a
+     * probe with NO register write - the Saroo answers it and never gets
+     * the writes - and only if the RAM does not answer (Action Replay Pro:
+     * real DRAM, reads 0xFFFF until enabled) the same setup is applied. */
+    if (cart_id == CART_ID_BYTE_1M || cart_id == 0x1A || cart_id == 0xDA ||
+        !cart_quick_probe(CART_RAM_UNC))
     {
+        cart_setup_written = 1;
         *CART_INIT_ADDR = 0x0001;
         {
             volatile int d;
@@ -567,8 +735,15 @@ int Saturn_CartInit(void)
         }
     }
 
+    /* 2026-11-23: a 1 MB cart is TWO 512 KB banks, at 0x22400000 and
+     * 0x22600000 - not 1 MB in a row. 0x22480000-0x224FFFFF mirrors the
+     * first bank, so the old "1 MB from the base" probed the mirror (the
+     * middle probe at +512 KB passed on the same RAM as +0) and described
+     * a size that is not there. Only bank 0 is used: everything this file
+     * places on a small cart (directory, hot lumps, the record slot) sits
+     * below 512 KB anyway. Bank 1 stays unused. */
     if (cart_id == CART_ID_BYTE_1M || cart_id == 0x1A || cart_id == 0xDA)
-        size = 1UL * 1024UL * 1024UL;
+        size = 512UL * 1024UL;
     else
         size = (unsigned)CART_RAM_SIZE_4M;   /* assume 4 MB on any other id */
 
@@ -584,56 +759,52 @@ int Saturn_CartInit(void)
      * the plain cached CS1 address â€” while this port's 0x42400000 area-2
      * mirror failed write/verify on the same hardware (every probe at
      * offset 0, 2026-08-30) even though the CS2 ID read at 0x24FFFFFF
-     * works. Probe the CS1 cached address FIRST; only fall back to
-     * 0x42400000 if it doesn't answer. Every later cart access (hot
+     * works. Probe the CS1 address (see the 2026-11-23 note below: the
+     * 0x42400000 fallback was removed). Every later cart access (hot
      * lump copies, W_GetRawLumpData dispatch) goes through
      * cart_base_ptr, so both paths stay uniform. */
     saturn_cart_rw_point = 0;
-    /* SMOKE (12,12,12): entering the mirror write-probes (16-bit
-     * write/verify at 0x22400000, then 0x42400000). Held on SMOKE = the
+    /* SMOKE (12,12,12): entering the write-probes (16-bit
+     * write/verify at 0x22400000). Held on SMOKE = the
      * first cart WRITE hung or the bus locked up â€” on real hardware this
      * is where a flashcart that dislikes writes shows itself. */
     Saturn_StageColor(JO_COLOR_SATURN_RGB(12, 12, 12));
+    /* 2026-11-23: the 0x42400000 fallback is GONE. On the SH-2,
+     * 0x4xxxxxxx is the cache's associative PURGE area, not a mirror of
+     * the cart: writes there only purge cache lines and reads do not
+     * return RAM, which is why every probe there failed. If 0x22400000
+     * (the cache-through address) does not answer, nothing else will:
+     * the cart is not usable and the game runs in CD-stream mode. */
     {
-        int p_cached  = probe_cart_mirror(CART_RAM_CACHED, size);
-        int p_mirror  = (p_cached == 0) ? 0 : probe_cart_mirror(CART_RAM_BASE, size);
+        int p_cached  = probe_cart_mirror(CART_RAM_UNC, size);
 
         if (p_cached == 0)
         {
-            cart_base_ptr          = (unsigned char *)CART_RAM_CACHED;
-            saturn_cart_base_addr  = (unsigned int)CART_RAM_CACHED;
-        }
-        else if (p_mirror == 0)
-        {
-            cart_base_ptr          = (unsigned char *)CART_RAM_BASE;
-            saturn_cart_base_addr  = (unsigned int)CART_RAM_BASE;
+            cart_base_ptr          = (unsigned char *)CART_RAM_UNC;
+            saturn_cart_base_addr  = (unsigned int)CART_RAM_UNC;
         }
         else
         {
-            /* Neither mirror answers 16-bit writes. Point codes: 1/2/3 =
-             * 0x22400000 failed at start/middle/end, 4/5/6 = 0x42400000
-             * failed likewise. Demote to CD-stream mode â€” I_WadBase
-             * dispatches on cart_initialized, so leaving it set with a
-             * NULL cart_base_ptr would write through NULL. */
-            cart_base_ptr           = NULL;
-            saturn_cart_base_addr   = 0;
-            saturn_cart_rw_point    = (p_mirror == p_cached) ? p_cached : (3 + p_mirror);
-            saturn_cart_rw_ok       = 0;
-            saturn_cart_probe_failed = 1;
-            cart_initialized        = 0;
-            return 0;
+            /* The cart does not answer 16-bit writes. Point codes 1/2/3 =
+             * failed at start/middle/end (4/5/6 were the removed
+             * 0x42400000 probe and can no longer appear). */
+            return cart_demote(p_cached);
         }
     }
 
-    /* 32-bit longword write/verify on the CHOSEN mirror â€” memcpy into
-     * cart moves longwords, so this width must work too. Point codes
-     * 7/8/9 = failed at start/middle/end of the chosen base. */
+    /* 32-bit longword write/verify - memcpy into the cart moves
+     * longwords, so this width must work too. Point codes 7/8/9 = failed
+     * at start/middle/end.
+     * 2026-11-23: a failure here now DEMOTES the cart (CD-stream mode).
+     * It used to return 1 and keep the cart in use, so every later memcpy
+     * wrote longwords to a cart that had just failed a longword write:
+     * silently corrupt lumps instead of a slower, correct boot. */
     if (!probe_cart_long((volatile unsigned long *)(saturn_cart_base_addr + 0u), 0xDEADBEEFUL))
-    { saturn_cart_rw_point = 7; saturn_cart_rw_ok = 0; return 1; }
+        return cart_demote(7);
     if (!probe_cart_long((volatile unsigned long *)(saturn_cart_base_addr + (size >> 1)), 0xCAFEBABEUL))
-    { saturn_cart_rw_point = 8; saturn_cart_rw_ok = 0; return 1; }
+        return cart_demote(8);
     if (!probe_cart_long((volatile unsigned long *)(saturn_cart_base_addr + size - 4u), 0x12345678UL))
-    { saturn_cart_rw_point = 9; saturn_cart_rw_ok = 0; return 1; }
+        return cart_demote(9);
     saturn_cart_rw_ok = 1;
 
     /* r68 SIZE MARCH: the probes above are three one-off writes, but the
@@ -670,20 +841,50 @@ int Saturn_CartInit(void)
                                   (saturn_cart_base_addr + steps[si] - 2u),
                                   0x5A5Au))
             {
-                cart_total_bytes         = steps[si];  /* verified extent */
-                saturn_cart_size         = steps[si];
+                /* 2026-11-23: the usable size is the last step that
+                 * PASSED. It used to be steps[si], which counts the very
+                 * address that just failed as good (the fill region and
+                 * the record slot could then sit on it). A failure at the
+                 * first step leaves nothing verified: no cart. */
+                if (si == 0)
+                    return cart_demote(10);
+                cart_total_bytes         = steps[si - 1];
+                saturn_cart_size         = steps[si - 1];
+                /* A failed march step is hard evidence the cart is smaller
+                 * (or mirrors): the Z zone (+2..4 MB) and texture arena
+                 * gate on cart_real_bytes, which the 1008 KB policy clamp
+                 * deliberately leaves alone - but this is not that clamp.
+                 * Without it both were placed on unverified/mirrored RAM
+                 * (2026-11-22). */
+                cart_real_bytes          = steps[si - 1];  /* last step that passed */
                 saturn_cart_rw_point     = 10 + si;
+                saturn_cart_rw_ok        = 0;
+                break;
+            }
+            /* 2026-11-24: the RAM below steps[si] answers; if the word AT
+             * steps[si] is the word at +0 again, the cart ends there and
+             * everything above is a mirror (the Z zone at +2 MB would sit
+             * on the hot lumps). Point codes 20-22 = mirror at 512K/1M/2M. */
+            if (cart_aliases(saturn_cart_base_addr, steps[si]))
+            {
+                cart_total_bytes         = steps[si];
+                saturn_cart_size         = steps[si];
+                cart_real_bytes          = steps[si];
+                saturn_cart_rw_point     = 20 + si;
                 saturn_cart_rw_ok        = 0;
                 break;
             }
         }
         /* r69 HARD CLAMP: r63-r67 froze at F~1000-1100 KB and the r68
-         * march saw the 1 MB point fail outright. Every cart write is
-         * held below 1008 KB â€” 16 KB of safety margin under the 1 MB
-         * line. The prewarm cap (hot_cap) follows cart_total_bytes, so
-         * surplus hot lumps demote to COLD/CD at arm time. Paint the
-         * clamp as the final breadcrumb â€” "C=01008" on screen = the
-         * clamp ran. */
+         * march saw the 1 MB point fail outright, so every fill write was
+         * held below 1008 KB. Those boots predate the Saroo FPGA update
+         * for Sega RAM-cart A-bus timings, the mirror check above and the
+         * verified cart writes (2026-11-24), and the Z zone at 2..4 MB
+         * worked all along. 2026-11-25: OFF by default - the march above
+         * is the only size limit now. Build with -DSATURN_CART_CLAMP_1MB=1
+         * to bring the old clamp (and the 1008 KB arena end) back.
+         * "C=01008" on screen = the clamp ran. */
+#if SATURN_CART_CLAMP_1MB
         if (cart_total_bytes > 1008u * 1024u)
         {
             char bc2[8];
@@ -693,7 +894,22 @@ int Saturn_CartInit(void)
             Saturn_Udec0(bc2 + 2, cart_total_bytes >> 10, 5);
             Saturn_StageText(8, 208, bc2);
         }
+#endif
     }
+
+#if SATURN_CART_XRAM
+    /* SAROO XRAM: only on a fully verified 4 MB cart that needed no setup
+     * write (see cart_xram_probe). A failed probe just leaves it unused. */
+    if (cart_id == CART_ID_BYTE_4M && !cart_setup_written &&
+        saturn_cart_rw_ok && cart_real_bytes == (unsigned)CART_RAM_SIZE_4M)
+    {
+        saturn_cart_xram_state = cart_xram_probe();
+        if (saturn_cart_xram_state == 1)
+            cart_xram_bytes = (unsigned int)CART_XRAM_SIZE;
+    }
+#else
+    (void)cart_setup_written;
+#endif
     return 1;
 }
 
@@ -701,6 +917,33 @@ int Saturn_CartInit(void)
 int Saturn_CartPresent(void)
 {
     return cart_initialized;
+}
+
+/* Level texture arena (2026-11-20): cart 512 KB .. 1008 KB. The hot fill
+ * stops below SATURN_CART_REC_OFF (512 KB - 512) since r92; r69-r91 filled
+ * up to the 1008 KB clamp on real hardware, so this range is HW-proven and
+ * now unused. saturn_tex.c places baked textures here when WRAM-L is full,
+ * before falling back to the Z zone (E3M6: ~2.1 MB of level data would
+ * not fit the 2 MB zone). Reset per level by the texture loader.
+ * 2026-11-25: with the 1008 KB clamp off the arena runs up to the Z zone
+ * (512 KB .. 2 MB = 1.5 MB, was 496 KB); the 1008 KB..2 MB range was
+ * never used by anything. The guard below already requires the march to
+ * have verified the whole 4 MB (cart_real_bytes), so a smaller or
+ * mirroring cart never gets it. */
+#define CART_ARENA_OFF   0x00080000UL
+#if SATURN_CART_CLAMP_1MB
+#define CART_ARENA_END   (1008UL * 1024UL)
+#else
+#define CART_ARENA_END   CART_HOT_CAP
+#endif
+byte *Saturn_CartArena(unsigned int *size)
+{
+    if (!cart_initialized || cart_real_bytes < (CART_HOT_CAP + CART_ZONE_SIZE) ||
+        SATURN_CART_REC_OFF + 512u > CART_ARENA_OFF)
+        return NULL;
+    if (size)
+        *size = (unsigned int)(CART_ARENA_END - CART_ARENA_OFF);
+    return (byte *)(CART_RAM_UNC + CART_ARENA_OFF);
 }
 
 /* Z-zone base: the cart's upper half via the CACHED mirror (the zone
@@ -718,7 +961,22 @@ byte *Saturn_ZoneBase(int *size)
         return NULL;
     if (size)
         *size = (int)CART_ZONE_SIZE;
-    return (byte *)(CART_RAM_CACHED + CART_ZONE_OFF);
+#ifndef SATURN_ZONE_CACHED
+#define SATURN_ZONE_CACHED 0
+#endif
+#if SATURN_ZONE_CACHED
+    /* NOTE 2026-11-20: CART_RAM_UNC (0x22400000) is the SH-2
+     * CACHE-THROUGH address (0x2xxxxxxx); the cached view of the cart
+     * is 0x02400000. The zone is written only by the master CPU, so
+     * the cached view would be coherent, but it MEASURED SLOWER (5thPlanet,
+     * w/p2/m1a: 2 fewer frames per 240 fields each; D-miss +0.4..0.8 ms vs
+     * uncached -0.2): zone data is read sparsely, a 16-byte line fill over
+     * the 16-bit A-bus costs 8 accesses and evicts the renderer's lines.
+     * So the zone stays uncached (the default below). */
+    return (byte *)((CART_RAM_UNC & 0x0FFFFFFFUL) + CART_ZONE_OFF);
+#else
+    return (byte *)(CART_RAM_UNC + CART_ZONE_OFF);
+#endif
 }
 
 /* Compare 8-character big-endian DOOM lump name (case-insensitive).
@@ -898,17 +1156,68 @@ volatile unsigned int saturn_prof_cpy_vbl = 0;
  * space-out E-poll. */
 volatile unsigned int saturn_dsp_engine_armed = 1;   /* r95: armed (A/B leg done — Kronos identical with and without) */
 
-/* r102 DSP-eval: FULL readback verify of EVERY DSP-copied 2 KB chunk
- * (the r71 one-time-full + 2-byte-spot policy only proved the FIRST
- * chunk byte-exact). kb counts verified KB (+2 per chunk); bad counts
- * chunks whose readback mismatched (repaired by CPU memcpy, per the
- * r71 policy — the DSP path is NOT demoted so the failure census
- * keeps accumulating). The in-loop census row X paints bad and V
- * paints kb every 64 vbl, so one photo mid-play reads the totals:
- * the standing directive is that the CD->cart transfer must be proven
- * correct, not assumed. */
+/* Cart write read-back census (r102; since 2026-11-24 for every cart
+ * write, see cart_copy_verify): kb counts verified KB; bad counts copies
+ * whose read-back mismatched (each is copied again). The in-loop census
+ * row X paints bad and V paints kb every 64 vbl, so one photo mid-play
+ * reads the totals: the CD->cart transfer must be proven correct, not
+ * assumed. */
 volatile unsigned int saturn_dsp_verify_kb  = 0;
 volatile unsigned int saturn_dsp_verify_bad = 0;
+/* 2026-11-24: chunks still wrong after the retry (the cart keeps them
+ * wrong: those lumps will read back corrupt). Should stay 0. */
+volatile unsigned int saturn_cart_verify_fail = 0;
+
+/* Does the cart hold src[0..n) at dst? Read back through the cart's
+ * cache-through address (no stale SH-2 cache line can fake it), 16 bits
+ * at a time when both sides allow it, else byte by byte. */
+static int cart_matches(const unsigned char *dst, const volatile unsigned char *src,
+                        unsigned int n)
+{
+    const volatile unsigned char *c =
+        (const volatile unsigned char *)(0x20000000u | (0x0FFFFFFFu & (unsigned int)dst));
+    unsigned int j;
+
+    if ((((unsigned int)c | (unsigned int)src) & 1u) == 0)
+    {
+        const volatile unsigned short *c16 = (const volatile unsigned short *)c;
+        const volatile unsigned short *s16 = (const volatile unsigned short *)src;
+        for (j = 0; j < (n >> 1); j++)
+            if (c16[j] != s16[j])
+                return 0;
+        j <<= 1;
+    }
+    else
+        j = 0;
+    for (; j < n; j++)
+        if (c[j] != src[j])
+            return 0;
+    return 1;
+}
+
+/* 2026-11-24: every cart write of the WAD loader goes through here: CPU
+ * copy, read back, one more copy + read back on a mismatch. The old checks
+ * only ran after a DSP copy, and Saturn_DspCartCopy2K is a stub that
+ * always fails, so no cart write was ever verified. Caller holds the
+ * cart-write critical section. Returns 0 when the cart holds the data. */
+static int cart_copy_verify(unsigned char *dst, const volatile unsigned char *src,
+                            unsigned int n)
+{
+    int tries;
+
+    for (tries = 0; tries < 2; tries++)
+    {
+        memcpy(dst, (const void *)src, n);
+        if (cart_matches(dst, src, n))
+        {
+            saturn_dsp_verify_kb += (n + 1023u) >> 10;
+            return 0;
+        }
+        saturn_dsp_verify_bad++;
+    }
+    saturn_cart_verify_fail++;
+    return -1;
+}
 
 /* r72: total cart bytes written (KB, +2 per staged 2 KB sector â€” both
  * the DSP path and its memcpy repairs/fallbacks). The ISR's pre-loop
@@ -1241,8 +1550,13 @@ static int saturn_copy_from_here(unsigned char *d, unsigned int within,
     /* Multi-sector GFS reads are only direct into cart DRAM (A-bus,
      * uncached â€” no SH-2 OC coherency question) when the cart exists.
      * Cached destinations (heap/BSS fallback) keep the staged path. */
+    /* 2026-11-23: test against cart_real_bytes (the whole cart), not
+     * cart_total_bytes: that one was the FILL clamp (1008 KB), so reads
+     * into the Z zone at +2..4 MB (saturn_cd_big, zone copies) were
+     * classed "not in cart" and their cart writes ran unprotected. */
+    /* 2026-11-25: + SAROO XRAM, contiguous above the 4 MB cart. */
     in_cart = cart_initialized && d >= cart_base_ptr
-              && d < cart_base_ptr + cart_total_bytes;
+              && d < cart_base_ptr + cart_real_bytes + cart_xram_bytes;
 
     /* r64: during the boot drain even this multi-sector path is gated
      * to the staged 1-sector loop (saturn_fill_boot_mode â€” see
@@ -1262,7 +1576,18 @@ static int saturn_copy_from_here(unsigned char *d, unsigned int within,
                                  * P/W row at all */
         {
             unsigned int t0 = saturn_vbl_count;         /* r66 */
-            memcpy(d, (const void *)(saturn_sect_view() + within), take);
+            /* 2026-11-23: the partial head is a cart write too - same
+             * critical section as the whole sectors below (it ran with
+             * interrupts on; the fill splits every unaligned lump into
+             * such a head). */
+            if (in_cart)
+            {
+                Saturn_CartWriteBegin();
+                cart_copy_verify(d, saturn_sect_view() + within, take);
+                Saturn_CartWriteEnd();
+            }
+            else
+                memcpy(d, (const void *)(saturn_sect_view() + within), take);
             saturn_prof_cpy_vbl += saturn_vbl_count - t0;
         }
         saturn_gfs_site = 0;
@@ -1331,39 +1656,14 @@ static int saturn_copy_from_here(unsigned char *d, unsigned int within,
                                  * instead of nothing */
         {
             unsigned int t0 = saturn_vbl_count;         /* r66 */
-            /* r72: cart-write critical section â€” VBlank-IN masked
-             * (SCU manual p03_06: A-bus write sequences must not be
-             * split by interrupts) across the write burst, the verify
-             * reads and any repair memcpy. */
+            /* r72: cart-write critical section (SCU manual p03_06: A-bus
+             * write sequences must not be split by interrupts) across the
+             * write burst and its read-back (cart_copy_verify). */
             Saturn_GsubStamp(9);
             if (in_cart)
             {
                 Saturn_CartWriteBegin();
-                if (Saturn_DspCartCopy2K(d,
-                        (const void *)SATURN_SECT_UNC) == 0)
-                {
-                    const volatile unsigned int *src_v =
-                        (const volatile unsigned int *)saturn_sect_view();
-                    volatile unsigned int *cart_v =
-                        (volatile unsigned int *)(0x40000000u |
-                            (0x0FFFFFFFu & (unsigned int)d));
-                    unsigned int j;
-                    int bad = 0;
-
-                    for (j = 0; j < 512u; j++)
-                        if (cart_v[j] != src_v[j]) { bad = 1; break; }
-                    saturn_dsp_verify_kb += 2;
-                    if (bad)
-                    {
-                        saturn_dsp_verify_bad++;
-                        memcpy(d, (const void *)saturn_sect_view(), 2048u);
-                    }
-                }
-                else
-                {
-                    memcpy(d, (const void *)saturn_sect_view(), 2048u);
-                    saturn_dsp_verify_kb += 2;
-                }
+                cart_copy_verify(d, saturn_sect_view(), 2048u);
                 Saturn_CartWriteEnd();
             }
             else
@@ -1471,7 +1771,16 @@ static int saturn_copy_from_here(unsigned char *d, unsigned int within,
         saturn_gfs_site = 10;
         {
             unsigned int t0 = saturn_vbl_count;         /* r66 */
-            memcpy(d, (const void *)saturn_sect_view(), left);
+            /* 2026-11-23: the partial tail is a cart write too (see the
+             * partial head above). */
+            if (in_cart)
+            {
+                Saturn_CartWriteBegin();
+                cart_copy_verify(d, saturn_sect_view(), left);
+                Saturn_CartWriteEnd();
+            }
+            else
+                memcpy(d, (const void *)saturn_sect_view(), left);
             saturn_prof_cpy_vbl += saturn_vbl_count - t0;
         }
         saturn_gfs_site = 0;
@@ -1519,57 +1828,22 @@ int saturn_iwad_pread(unsigned int pos, void *dest, unsigned int nbytes)
 
     saturn_io_diag_oks = 0;   /* count sectors staged by THIS pread */
 
-    /* Positioning. Absolute GFS_Seek(GFS_SEEK_SET) has refused every far
-     * seek on this setup, so use Jo Engine's own proven pattern instead
-     * (jo_engine/fs.c seek_forward): ONE relative GFS_Seek(GFS_SEEK_CUR)
-     * with the forward sector delta. A backward target re-opens first
-     * (fresh handle sits at sector 0, so the delta is then the target
-     * itself). If we are already at the target sector, no seek at all â€”
-     * the header read right after open is therefore a pure sequential
-     * read, same as the font load. */
+    /* Positioning. If we are already at the target sector, no seek at all
+     * (the header read right after open is a pure sequential read).
+     * 2026-11-23: jo 2026.1's __jo_fs_seek_sector is ABSOLUTE and costs
+     * nothing (it only sets the handle's sector; the next read starts the
+     * drive there), so a backward target needs no re-open and no PRIMER
+     * read of sector 0. That workaround was for SGL's GFS, which this file
+     * no longer uses, and it cost two physical CD seeks (to the WAD start
+     * and back) on every backward read - every out-of-order lump read of
+     * a level load. Any target, forward or backward, is one seek below;
+     * the walk fallbacks still cover a refused seek. */
     if (saturn_gfs_pos != sector)
     {
         int positioned = 0;
 
-        if (saturn_gfs_pos > sector)
-        {
-            if (saturn_walk_to_sector(0, 1) < 0)   /* re-open: position 0 */
-                return -1;
-            /* PRIMER (2026-09-06 title stripes): the first GFS_Fread
-             * after a mid-session re-open ANSWERS (probe2: F2 returned
-             * 0800, seek and position bookkeeping honest) without
-             * landing data â€” the stage kept the boot's last directory
-             * sector. The boot's own proven pattern is open -> read
-             * sector 0 -> seek -> read, so replicate it: one primer
-             * read of sector 0 VERIFIED against the IWAD magic; if the
-             * magic never lands, walk forward from 0 on the fresh
-             * handle (slow, proven) instead of trusting the relative
-             * seek. */
-            if (sector > 0)
-            {
-                int primed = 0;
-
-                for (retry = 0; retry < 4 && !primed; retry++)
-                {
-                    const unsigned char *sv;
-
-                    if (saturn_gfs_read_sector() < 0)
-                        continue;
-                    sv = (const unsigned char *)saturn_sect_view();
-                    if (sv[0] == 'I' && sv[1] == 'W' &&
-                        sv[2] == 'A' && sv[3] == 'D')
-                        primed = 1;
-                }
-                if (!primed)
-                {
-                    if (saturn_walk_to_sector(sector, 1) < 0)
-                        return -1;
-                    positioned = 1;    /* walk left us at the target */
-                }
-            }
-            if (saturn_gfs_pos == sector)
-                positioned = 1;        /* sector 0: the re-open was it */
-        }
+        /* (the re-open + primer backward path was removed 2026-11-24;
+         * see the commit history for it) */
         if (!positioned)
         {
         for (retry = 0; retry < 8; retry++)
@@ -1962,6 +2236,22 @@ byte *I_WadBase(void)
      * hot-cart capacity; those lumps just stream from CD instead. */
     if (hot_cap > SATURN_CART_REC_OFF)
         hot_cap = SATURN_CART_REC_OFF;
+    /* 2026-11-25 SAROO XRAM: the hot region moves to XRAM (cart offsets
+     * 4..12 MB), led by a one-entry-per-lump fill queue, and pass 3 below
+     * takes every remaining lump: the whole WAD becomes cart-resident as
+     * the background fill completes. The 4 MB cart keeps its directory,
+     * record slot, texture arena and Z zone exactly as before (its old
+     * 36 KB..512 KB hot region is left unused). */
+    if (cart_initialized && cart_xram_bytes)
+    {
+        unsigned int qbytes = (((unsigned)numlumps * (unsigned)sizeof(saturn_fill_t))
+                               + 2047u) & ~2047u;
+
+        saturn_fill_queue = (saturn_fill_t *)(cart_base_ptr + CART_XRAM_OFF);
+        saturn_fill_max   = numlumps;
+        cart_used_bytes   = (unsigned)CART_XRAM_OFF + qbytes;
+        hot_cap           = (unsigned)CART_XRAM_OFF + cart_xram_bytes;
+    }
     saturn_fill_head   = 0;
     saturn_fill_count  = 0;
     saturn_fill_active = cart_initialized ? 1 : 0;
@@ -1971,13 +2261,21 @@ byte *I_WadBase(void)
      * Pass 0: First-frame critical named lumps + first map block (THINGS..BLOCKMAP)
      * Pass 1: ALL flats (F_START..F_END) - critical for VDP1 floor/ceiling rendering
      * Pass 2: Patches and Sprites (remaining space under hot_cap and queue limit)
+     * Pass 3: (SAROO XRAM only) every other lump - later maps, sounds,
+     *         music, demos, the rest
      */
     uint8_t placed[512];
     memset(placed, 0, sizeof(placed));
 
     int pass;
-    for (pass = 0; pass < 3; pass++)
+    int npasses = cart_xram_bytes ? 4 : 3;
+    unsigned int hot_start = cart_used_bytes;
+    saturn_fill_hot_start   = hot_start;
+    saturn_fill_block_count = -1;   /* set below (XRAM) or after the loop */
+    for (pass = 0; pass < npasses; pass++)
     {
+        if (pass == 3)
+            saturn_fill_need_count = saturn_fill_count;   /* passes 0-2: what rendering reads */
         for (i = 0; i < numlumps; i++)
         {
             if (i < 4096 && (placed[i >> 3] & (1 << (i & 7))))
@@ -2001,8 +2299,15 @@ byte *I_WadBase(void)
                     first_map_block_end > first_map_block_start &&
                     i >= first_map_block_start && i < first_map_block_end)
                     is_hot = 1;
-                else if (lump_is_named_hot(dir[i].name))
+                else if (lump_is_named_hot(dir[i].name) &&
+                         (unsigned)BIGLONG(dir[i].size) <= 32768u)
                     is_hot = 1;
+                /* 2026-11-20: full-screen pictures (TITLEPIC, CREDIT, HELP1,
+                 * INTERPIC, VICTORY2, PFUB1/2: ~67 KB each, 470 KB in the
+                 * retail WAD) wait for pass 2 - they took nearly the whole
+                 * 512 KB hot region ahead of the flats, so every flat a
+                 * retail level used was copied into the Z zone (E2M5 ran
+                 * out). Menus/intermissions stream them from CD instead. */
             }
             else if (pass == 1)
             {
@@ -2010,9 +2315,23 @@ byte *I_WadBase(void)
                     i > first_flat && i < last_flat)
                     is_hot = 1;
             }
+            else if (pass == 3)
+            {
+                /* XRAM: everything left, except lumps the game never reads
+                 * in play: sound effects (DS*: s_sound.c loads all of them
+                 * into SCSP RAM once at startup), PC-speaker sounds (DP*) and
+                 * music (D_*: I_PlaySong is empty). They cost ~2 MB / ~5 s of
+                 * CD time ahead of the menus/intermission graphics
+                 * (2026-11-27, E4M9 hitch study). */
+                is_hot = !(dir[i].name[0] == 'D' &&
+                           (dir[i].name[1] == 'S' || dir[i].name[1] == 'P' ||
+                            dir[i].name[1] == '_'));
+            }
             else /* pass == 2 */
             {
-                if (first_patch >= 0 && last_patch >= 0 &&
+                if (lump_is_named_hot(dir[i].name))
+                    is_hot = 1;                 /* the big pictures, if room is left */
+                else if (first_patch >= 0 && last_patch >= 0 &&
                     i > first_patch && i < last_patch)
                     is_hot = 1;
                 else if (first_sprt >= 0 && last_sprt >= 0 &&
@@ -2029,13 +2348,20 @@ byte *I_WadBase(void)
             int          is_first_frame_critical = 0;
 
             cart_off = cart_used_bytes;
-            if (is_hot && lump_size > FILL_PREWARM_MAX)
+            /* the per-lump cap only protects the small 512 KB region; in
+             * XRAM the capacity check alone decides */
+            if (is_hot && lump_size > FILL_PREWARM_MAX && !cart_xram_bytes)
                 is_hot = 0;
 
             if (is_hot && lump_size > 0 && cart_initialized &&
                 cart_off + lump_size <= hot_cap &&
-                saturn_fill_count < SATURN_FILL_QUEUE_MAX)
+                saturn_fill_count < saturn_fill_max)
             {
+                /* XRAM: the blocking drain stops before the first entry
+                 * that crosses XRAM_BLOCK_BYTES of placements */
+                if (cart_xram_bytes && saturn_fill_block_count < 0 &&
+                    cart_off + lump_size - hot_start > (unsigned)XRAM_BLOCK_BYTES)
+                    saturn_fill_block_count = saturn_fill_count;
                 if (lump_name_eq(dir[i].name, "PLAYPAL")  ||
                     lump_name_eq(dir[i].name, "COLORMAP") ||
                     lump_name_eq(dir[i].name, "FONT1")    ||
@@ -2096,6 +2422,8 @@ byte *I_WadBase(void)
      * saturn_fill_remaining tracks count-head from the per-frame drain. */
     saturn_fill_total = saturn_fill_count;
     saturn_fill_remaining = saturn_fill_count;
+    if (saturn_fill_block_count < 0)
+        saturn_fill_block_count = saturn_fill_count;   /* block on all */
 
     /* Sub-stage marker: TEAL-GREEN = I_WadBase complete (directory
      * rewritten, fill queue armed). The next stages are Z_Init + player
@@ -2201,12 +2529,44 @@ void saturn_iwad_fill_drain_all(void)
 
     /* r64: boot-drain sync-only gate (see saturn_fill_boot_mode). */
     saturn_fill_boot_mode = 1;
-    while (saturn_fill_active && saturn_fill_head < saturn_fill_count &&
+    while (saturn_fill_active && saturn_fill_head < saturn_fill_block_count &&
            (int)(saturn_vbl_count - v0) < 60 * 60)
         saturn_iwad_background_fill();
+    /* SAROO XRAM: then up to XRAM_LOAD_SLICE_VBLS more of the whole-WAD
+     * queue behind this load screen - back-to-back reads keep the drive
+     * streaming, unlike in-game single sectors - so the WAD becomes
+     * resident over the first level loads at no in-game cost. */
+#ifndef XRAM_LOAD_SLICE_VBLS
+#define XRAM_LOAD_SLICE_VBLS 300   /* 5 s per level load */
+#endif
+    saturn_fill_block_vbls = (int)(saturn_vbl_count - v0);
+    saturn_fill_slice_vbls = 0;
+    saturn_fill_loads++;
+    if (cart_xram_bytes)
+    {
+        unsigned int v1 = saturn_vbl_count;
+
+        /* first the render lumps, to the end (60 s watchdog) ... */
+        while (saturn_fill_active && saturn_fill_head < saturn_fill_need_count &&
+               (int)(saturn_vbl_count - v1) < 60 * 60)
+            saturn_iwad_background_fill();
+        unsigned int v2 = saturn_vbl_count;
+        /* ... then the usual 5 s slice of the rest */
+        while (saturn_fill_active && saturn_fill_head < saturn_fill_count &&
+               (int)(saturn_vbl_count - v2) < XRAM_LOAD_SLICE_VBLS)
+            saturn_iwad_background_fill();
+        saturn_fill_slice_vbls = (int)(saturn_vbl_count - v1);   /* HUD row 3 T x/n: both parts */
+    }
     saturn_fill_boot_mode = 0;
-    saturn_fill_remaining = 0;
-    saturn_fill_active = 0;
+    /* 2026-11-21: only switch the fill off when the queue really emptied;
+     * after a watchdog timeout the leftovers stay queued for the in-game
+     * async drain, as the comment above intends (it used to turn the fill
+     * off for good, so the rest streamed from CD on every access). */
+    if (!saturn_fill_active || saturn_fill_head >= saturn_fill_count)
+    {
+        saturn_fill_remaining = 0;
+        saturn_fill_active = 0;
+    }
 }
 
 /* Drain the background cart-fill queue. Called once per displayed frame
@@ -2249,6 +2609,30 @@ int saturn_iwad_background_fill(void)
          * frame but the CD pipe stays saturated â€” minutes -> ~10-20 s. */
         extern volatile unsigned int saturn_vbl_count;
         unsigned int v0 = saturn_vbl_count;
+        /* 2026-11-25 SAROO XRAM: the in-game tail of a whole-WAD queue is
+         * megabytes, not the few leftover entries the 2-vblank budget was
+         * made for - at that budget it held retail E1M1 at 7.8 fps in
+         * 5thPlanet. In this "lazy" mode a frame does at most XRAM_LAZY_OPS
+         * steps (a batch landing, a batch issued, or one sync sector), so
+         * the fill trickles in at ~2 KB per frame while the game runs at
+         * its normal rate. Lumps not filled yet still stream from CD. */
+        int lazy = cart_xram_bytes && !saturn_fill_boot_mode &&
+                   saturn_fill_head >= saturn_fill_block_count;
+        int lazy_ops = 0;
+#define XRAM_LAZY_OPS 2
+        /* ...and even that costs too much: 5thPlanet E3M6 went 15.5 ->
+         * 5.2 fps, ~100 ms/frame in jo_cd_command - a lone sector read
+         * per frame pays the drive's seek/spin-up every time. So by
+         * default the XRAM tail is NOT filled during play at all; each
+         * level load drains another slice instead (fill_drain_all). */
+#ifndef SATURN_XRAM_INGAME_FILL
+#define SATURN_XRAM_INGAME_FILL 0
+#endif
+        if (lazy && !SATURN_XRAM_INGAME_FILL)
+        {
+            saturn_fill_remaining = 0;   /* no HUD fill strip during play */
+            return 0;
+        }
 
         while (bytes < FILL_FRAME_BYTES)
         {
@@ -2258,9 +2642,23 @@ int saturn_iwad_background_fill(void)
              * chunks only while inside the vblank budget. */
             if (copied && (int)(saturn_vbl_count - v0) >= FILL_BUDGET_VBLS)
                 break;
+            if (lazy && lazy_ops >= XRAM_LAZY_OPS)
+                break;
+            lazy_ops++;
 
         if (fill_part_left == 0)
         {
+            /* 2026-11-23: stop at the end of the queue. Finishing the last
+             * entry mid-frame (the boot drain does) walked on into the
+             * zeroed entries behind it: head ran to 640 and past the array,
+             * its zero-size "copies" clobbered the neighbouring statics
+             * (saturn_fill_count read 188 for 108 entries), and
+             * hot_lump_filled's binary search over the garbage missed the
+             * upper hot lumps - I_ReadCDFile then streamed them from CD
+             * offset 0, the IWAD header: noise floors (retail FWATER, LAVA,
+             * GATE3, DEM1_5/6 ...) on every level after boot. */
+            if (saturn_fill_head >= saturn_fill_count)
+                break;
             nx = &saturn_fill_queue[saturn_fill_head];
             if (nx->lump_index & FILL_SYNCED)
             {
@@ -2290,15 +2688,9 @@ int saturn_iwad_background_fill(void)
 
             if (got > 0)
             {
-                /* r71: the Nw batch landed in the WRAM-H stage â move
-                 * it to the cart (SCU-DMA may never write the A-bus;
-                 * the DSP engine call is the one-line re-arm path, the
-                 * CPU memcpy from the stage is the live path). r102
-                 * DSP-eval: full readback verify of every landed batch
-                 * (was 2-byte spot), through the cart's cache-through
-                 * mirror â on mismatch or DSP timeout, repair with the
-                 * CPU memcpy from the stage view and count the chunk
-                 * in saturn_dsp_verify_bad. */
+                /* r71: the batch landed in the WRAM-H stage: move it to
+                 * the cart (SCU-DMA may never write the A-bus) with a CPU
+                 * copy and a full read-back (cart_copy_verify). */
                 unsigned char *cdst = cart_base_ptr + fill_txn_cart_off;
 
                 /* r72: cart-write critical section â VBlank-IN masked
@@ -2314,30 +2706,10 @@ int saturn_iwad_background_fill(void)
                      * just-landed batch copies correctly. */
                     if (!saturn_stage_probe((unsigned int)saturn_fill_stage))
                         saturn_stage_trip_now();
-                    const volatile unsigned int *src_v =
-                        (const volatile unsigned int *)
-                            saturn_stage_view();
-                    volatile unsigned int *cart_v =
-                        (volatile unsigned int *)(0x40000000u |
-                            (0x0FFFFFFFu & (unsigned int)cdst));
-                    unsigned int j;
-                    unsigned int nw = ((unsigned int)got) >> 2;
-                    int bad = (Saturn_DspCartCopy2K(cdst,
-                                  (const void *)SATURN_STAGE_UNC)
-                              != 0);
-
-                    /* Only the landed bytes are truth: got may be < 2 KB
-                     * on a partial batch, and beyond it both the stage
-                     * and the cart hold stale data. */
-                    for (j = 0; bad == 0 && j < nw; j++)
-                        if (cart_v[j] != src_v[j]) { bad = 1; break; }
-                    saturn_dsp_verify_kb += 2;
-                    if (bad)
-                    {
-                        saturn_dsp_verify_bad++;
-                        memcpy(cdst, (const void *)saturn_stage_view(),
-                               (unsigned int)got);
-                    }
+                    /* 2026-11-24: copy + read-back (cart_copy_verify).
+                     * Only the landed bytes are truth: got may be < 2 KB
+                     * on a partial batch. */
+                    cart_copy_verify(cdst, saturn_stage_view(), (unsigned int)got);
                 }
                 Saturn_CartWriteEnd();
                 saturn_cart_kb += 2;
@@ -2420,6 +2792,8 @@ int saturn_iwad_background_fill(void)
              * synchronous, so the per-frame byte cap applies. */
             if (head && chunk > 2048u - head)
                 chunk = 2048u - head;
+            if (lazy && chunk > 2048u)
+                chunk = 2048u;      /* lazy: one sector of sync CD time */
             if (chunk > FILL_FRAME_BYTES - bytes)
                 chunk = FILL_FRAME_BYTES - bytes;
             if (chunk > FILL_CHUNK_BYTES)
@@ -2461,6 +2835,27 @@ int saturn_iwad_background_fill(void)
     if (saturn_fill_head >= saturn_fill_count && fill_part_left == 0)
         saturn_fill_active = 0;
     return entries;
+}
+
+/* HUD fill readout (saturn_hud.c row 3). filled/total = queue entries
+ * resident / queued (boot-synced entries count once the drain passes
+ * them); kb = KB of lump data resident; loads = level loads seen;
+ * block/slice = vblanks the last load spent in the blocking drain / the
+ * XRAM slice. */
+void Saturn_FillStats(int *filled, int *total, int *kb, int *loads,
+                      int *block_vbls, int *slice_vbls)
+{
+    unsigned int end;
+
+    end = (saturn_fill_head < saturn_fill_count)
+        ? saturn_fill_queue[saturn_fill_head].cart_off : cart_used_bytes;
+    *filled     = saturn_fill_head;
+    *total      = saturn_fill_count;
+    *kb         = (end > saturn_fill_hot_start)
+                ? (int)((end - saturn_fill_hot_start) >> 10) : 0;
+    *loads      = saturn_fill_loads;
+    *block_vbls = saturn_fill_block_vbls;
+    *slice_vbls = saturn_fill_slice_vbls;
 }
 
 /* ====== Hot-fill state (queue-indexed lookup) ====== */
@@ -2562,6 +2957,7 @@ int I_SeekCDFile(int offset, int whence)
  * GFS seek + sector staging read (dozens of ms); d_main.c reports the
  * per-displayed-frame delta on the HUD. */
 int saturn_wad_cold_reads = 0;
+static byte *saturn_cd_big = NULL;   /* oversized cold lump (see I_ReadCDFile) */
 
 int I_ReadCDFile(int length)
 {
@@ -2570,6 +2966,11 @@ int I_ReadCDFile(int length)
     int          from_cart = 0;
 
     saturn_cd_pre_read_pos = (int)pos;
+    if (saturn_cd_big)
+    {
+        Z_Free(saturn_cd_big);      /* previous oversized lump's buffer */
+        saturn_cd_big = NULL;
+    }
 
     if (length <= 0)
     {
@@ -2608,6 +3009,19 @@ int I_ReadCDFile(int length)
     saturn_wad_cold_reads++;    /* profile: this read hit the CD */
     if ((unsigned)length > SATURN_CD_SCRATCH_SIZE)
     {
+        /* Retail lumps over the 64 KB scratch (E2M7 SIDEDEFS 67,560 B):
+         * a temporary zone block, returned by I_GetCDFileBuffer until the
+         * next CD read frees it (callers copy straight out, like the
+         * scratch). */
+        extern memzone_t *mainzone;
+        if (mainzone)
+            saturn_cd_big = (byte *)Z_Malloc(length, PU_STATIC);
+        if (saturn_cd_big &&
+            saturn_iwad_pread(real_cd, saturn_cd_big, (unsigned)length) == length)
+        {
+            saturn_cd_seek_pos = (int)(pos + (unsigned)length);
+            return length;
+        }
         I_Error("I_ReadCDFile: lump of %d bytes exceeds %u-byte scratch",
                 length, (unsigned)SATURN_CD_SCRATCH_SIZE);
         return -1;
@@ -2632,6 +3046,8 @@ int I_ReadCDFile(int length)
 void *I_GetCDFileBuffer(void)
 {
     unsigned int pos = (unsigned int)saturn_cd_pre_read_pos;
+    if (saturn_cd_big)
+        return saturn_cd_big;
     if (!(pos & COLD_BIAS) && cart_initialized && hot_lump_filled(pos, NULL))
         return cart_base_ptr + pos;
     return saturn_cd_scratch;
@@ -2654,6 +3070,16 @@ void *I_GetCDFileBuffer(void)
  *     allocations by Z_FreeTags at the next level load;
  *   - zone too full for the copy: the aliased scratch pointer (the old
  *     behavior) rather than failing the level setup. */
+/* Cart-resident bytes of `lump`, or NULL when it is a cold (CD) lump - no
+ * zone copy. R_FixupTextures uses it for the flats (2026-11-20): copying
+ * every cold flat cost the retail IWAD 107 x 4 KB of zone per level; the
+ * flats a level uses load on first use instead (Saturn_FlatDataExact). */
+void *I_PointResidentLump(int lump)
+{
+	void *raw = W_POINTLUMPNUM(lump);
+	return (raw == saturn_cd_scratch || raw == saturn_cd_big) ? NULL : raw;
+}
+
 void *I_PointStableLump(int lump)
 {
 	void	*raw;
@@ -2661,7 +3087,9 @@ void *I_PointStableLump(int lump)
 	int		length;
 
 	raw = W_POINTLUMPNUM(lump);	/* cart bytes, or fresh bytes in scratch */
-	if (raw != saturn_cd_scratch)
+	/* saturn_cd_big (cold lumps > 64 KB) is freed by the next CD read just
+	 * like scratch is overwritten: neither is stable (2026-11-21). */
+	if (raw != saturn_cd_scratch && raw != saturn_cd_big)
 		return raw;			/* stable: cart DRAM or in-RAM wad */
 
 	length = W_LumpLength(lump);

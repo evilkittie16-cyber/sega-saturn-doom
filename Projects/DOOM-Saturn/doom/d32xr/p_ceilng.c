@@ -27,7 +27,7 @@ void T_MoveCeiling (ceiling_t *ceiling)
 		case 1:		/* UP */
 			res = T_MovePlane(&ceiling->m,ceiling->speed,
 					ceiling->topheight,false,1,ceiling->direction);
-			if (!(gametic&7))
+			if (!(worldtic&7))
 			{
 				switch (ceiling->type)
 				{
@@ -57,7 +57,7 @@ void T_MoveCeiling (ceiling_t *ceiling)
 		case -1:	/* DOWN */
 			res = T_MovePlane(&ceiling->m,ceiling->speed,
 				ceiling->bottomheight,ceiling->crush,1,ceiling->direction);
-			if (!(gametic&7))
+			if (!(worldtic&7))
 			{
 				switch (ceiling->type)
 				{
@@ -154,7 +154,7 @@ int EV_DoCeiling (line_t *line, ceiling_e  type)
 			case fastCrushAndRaise:
 				ceiling->crush = true;
 				ceiling->topheight = sec->ceilingheight;
-				ceiling->bottomheight = sec->floorheight;
+				ceiling->bottomheight = sec->floorheight + 8*FRACUNIT;	/* vanilla: crushers stop 8 above the floor */
 				ceiling->direction = -1;
 				ceiling->speed = CEILSPEED * 2;
 				break;
@@ -165,6 +165,8 @@ int EV_DoCeiling (line_t *line, ceiling_e  type)
 			case lowerAndCrush:
 			case lowerToFloor:
 				ceiling->bottomheight = sec->floorheight;
+				if (type != lowerToFloor)
+					ceiling->bottomheight += 8*FRACUNIT;	/* vanilla */
 				ceiling->direction = -1;
 				ceiling->speed = CEILSPEED;
 				break;

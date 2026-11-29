@@ -21,7 +21,7 @@ DIVLUT_DEFS :=
 endif
 
 # Match the demo's proven boot configuration exactly.
-JO_COMPILE_WITH_VIDEO_MODULE = 1
+JO_COMPILE_WITH_VIDEO_MODULE = 0   # 2026-11-23: unused by DOOM; 5.7 KB of the 0x060C0000 static ceiling
 JO_COMPILE_WITH_SOFTWARE_RENDERER_MODULE = 1
 JO_COMPILE_WITH_BACKUP_MODULE = 0
 JO_COMPILE_WITH_TGA_MODULE = 1
@@ -29,7 +29,7 @@ JO_COMPILE_WITH_AUDIO_MODULE = 0
 JO_COMPILE_WITH_3D_MODULE = 0
 JO_COMPILE_WITH_PSEUDO_MODE7_MODULE = 0
 JO_COMPILE_WITH_EFFECTS_MODULE = 0
-JO_COMPILE_WITH_STORYBOARD_MODULE = 1
+JO_COMPILE_WITH_STORYBOARD_MODULE = 0   # 2026-11-23: unused (1.8 KB)
 # JO_COMPILE_WITH_FAST_BUT_LESS_ACCURATE_MATH removed in Jo Engine v2026.1
 JO_DEBUG = 1
 
@@ -59,6 +59,8 @@ SRCS = main.c \
        doom/src/saturn_vdp1.c \
        doom/src/saturn_cmdbuf.c \
        doom/src/saturn_hw_render.c \
+       doom/src/saturn_hw_slave_walls.c \
+       doom/src/saturn_hw_walk2.c \
        doom/src/saturn_vdp2_plane.c \
        doom/src/saturn_baked_flats.c \
        doom/src/saturn_baked_segs.c \
@@ -111,6 +113,10 @@ COMPILER_DIR=../../Compiler
 CCFLAGS += -I./doom/src -I./doom/d32xr
 # -fpermissive removed for C compilation
 CCFLAGS += -DMARS=1 -DSATURN=1
+# Jo's VDP1 command pipeline only draws a couple of 2D sprites here (the game
+# has its own VDP1 lists): 128 commands instead of 1000 frees ~63 KB of High
+# WRAM for the per-level fast pool (p_setup.c SATURN_LEVEL_POOL_BYTES).
+CCFLAGS += -DJO_VDP1_MAX_COMMANDS=128
 # Profiling build: `set SATURN_PROF=1` before compile.bat. Turns on the
 # per-subsector sub-timers, so the HUD prints B<bsp>/<aperture>/<occlusion>
 # and G<segs>/<wall quads>/<portals> (ms).
@@ -126,6 +132,19 @@ endif
 # Extra -D flags from the environment (profiling variants), e.g. "-DHW_SUBMAX=0".
 EXTRA_DEFS ?=
 CCFLAGS += $(EXTRA_DEFS)
+# HW_WALK2 (2026-11-24): two-CPU screen split - the slave walks the BSP for
+# the right part of the screen with its own copy of the renderer
+# (saturn_hw_walk2.c). Default ON since 2026-11-27 (user: "Coarse floors +
+# split"; dynamic mode 3 splits only frames where that measured cheaper).
+# -DHW_WALK2=0 in EXTRA_DEFS turns it off.
+HW_WALK2 ?= 1
+ifneq ($(findstring -DHW_WALK2=1,$(EXTRA_DEFS)),)
+HW_WALK2 := 1
+endif
+ifneq ($(findstring -DHW_WALK2=0,$(EXTRA_DEFS)),)
+HW_WALK2 := 0
+endif
+CCFLAGS += -DHW_WALK2=$(HW_WALK2)
 # JO_FS_MAX_FILES is 256 in Jo Engine v2026.1
 CCFLAGS += -fno-strict-aliasing
 
@@ -144,8 +163,8 @@ CCFLAGS += -ffunction-sections
 LDFILE := ./doom_hot.linker
 endif
 
-OBJS += doom/src/saturn_draw.o
-game.elf: doom/src/saturn_draw.o
+OBJS += doom/src/saturn_draw.o doom/src/saturn_hw_asm.o
+game.elf: doom/src/saturn_draw.o doom/src/saturn_hw_asm.o
 
 CCFLAGS_OPT = $(filter-out -Os,$(CCFLAGS)) -O2
 
@@ -173,11 +192,68 @@ endif
 doom/src/saturn_hw_render.o: doom/src/saturn_hw_render.c $(SATURN_HW_DEPS)
 	$(CC) $< $(DFLAGS) $(HW_RENDER_FLAGS) -DSATURN_VDP1_WALL=1 -DSATURN_LEAF_RENDERER -DSATURN_PVS -o $@
 
+# Slave copy of the wall emitters (HW_SLAVE_WALLS; empty object otherwise).
+# Every global is weakened so the duplicated header globals bind to the
+# master object's definitions (saturn_hw_slave_walls.c).
+doom/src/saturn_hw_slave_walls.o: doom/src/saturn_hw_slave_walls.c $(SATURN_HW_DEPS)
+	$(CC) $< $(DFLAGS) $(HW_RENDER_FLAGS) -DSATURN_VDP1_WALL=1 -DSATURN_LEAF_RENDERER -DSATURN_PVS -o $@
+	sh-elf-objcopy --weaken $@
+
+# Slave copy of the whole renderer walk (HW_WALK2, saturn_hw_walk2.c): the C
+# copy is partially linked with its own assembly of the asm kernels (their
+# ctx tables bind to this copy; list limits = saturn_hw_walk2.h HW_W2_*_CAP,
+# the five list symbols the asm names directly renamed to the copy's) and
+# every global except the walker entry points is localized.
+W2_ASM_DEFS = -Wa,--defsym,HW_CMDM_CAP=512 -Wa,--defsym,HW_CMDS_CAP=512 -Wa,--defsym,HW_VISIT_CAP=192
+W2_ASM_SYMS = --redefine-sym _saturn_cmd_m=_hw_w2_cmd_m --redefine-sym _saturn_cmd_m_count=_hw_w2_cmd_m_count \
+              --redefine-sym _saturn_v1w_captured=_hw_w2_v1w_captured --redefine-sym _saturn_v1w_cells=_hw_w2_v1w_cells \
+              --redefine-sym _saturn_v1w_drop=_hw_w2_v1w_drop
+doom/src/saturn_hw_walk2.o: doom/src/saturn_hw_walk2.c doom/src/saturn_hw_render.c $(SATURN_HW_DEPS) doom/src/saturn_hw_asm.s
+ifeq ($(HW_WALK2),1)
+	$(CC) $< $(DFLAGS) $(HW_RENDER_FLAGS) -DSATURN_VDP1_WALL=1 -DSATURN_LEAF_RENDERER -DSATURN_PVS -o doom/src/saturn_hw_walk2_c.o
+	$(CC) doom/src/saturn_hw_asm.s $(DFLAGS) $(W2_ASM_DEFS) -c -o doom/src/saturn_hw_asm_w2.o
+	sh-elf-objcopy $(W2_ASM_SYMS) doom/src/saturn_hw_asm_w2.o
+	$(CC) -m2 -nostdlib -r -o $@ doom/src/saturn_hw_walk2_c.o doom/src/saturn_hw_asm_w2.o
+	sh-elf-objcopy --keep-global-symbol=_hw_w2_entry --keep-global-symbol=_hw_w2_init $@
+else
+	$(CC) $< $(DFLAGS) $(HW_RENDER_FLAGS) -DSATURN_VDP1_WALL=1 -DSATURN_LEAF_RENDERER -DSATURN_PVS -o $@
+endif
+
 doom/src/saturn_baked_flats.o: doom/src/saturn_baked_flats.c
 	$(CC) $< $(DFLAGS) $(CCFLAGS_OPT) -o $@
 
+# Cold code (load time / 2D screens only) at -Os (2026-11-21): static BSS +
+# text must stay under 0x060C0000 (SGL work area); size beats speed here.
+CCFLAGS_COLD = $(filter-out -O2,$(CCFLAGS)) -Os
 doom/src/saturn_pak.o: doom/src/saturn_pak.c
-	$(CC) $< $(DFLAGS) $(CCFLAGS_OPT) -o $@
+	$(CC) $< $(DFLAGS) $(CCFLAGS_COLD) -o $@
+
+# bench tour (SATURN_BENCH builds only; empty otherwise): keeps bench builds near the ceiling
+doom/src/saturn_bench.o: doom/src/saturn_bench.c
+	$(CC) $< $(DFLAGS) $(CCFLAGS_COLD) -o $@
+
+doom/src/saturn_menu.o: doom/src/saturn_menu.c
+	$(CC) $< $(DFLAGS) $(CCFLAGS_COLD) -o $@
+
+doom/src/saturn_inter.o: doom/src/saturn_inter.c
+	$(CC) $< $(DFLAGS) $(CCFLAGS_COLD) -o $@
+
+doom/d32xr/p_setup.o: doom/d32xr/p_setup.c
+	$(CC) $< $(DFLAGS) $(CCFLAGS_COLD) -o $@
+
+# Rarely-run game code (attract demo, teleports, switch/door activation;
+# the door/button thinkers are a few per tic at most) - cold -Os.
+doom/src/saturn_demo.o: doom/src/saturn_demo.c
+	$(CC) $< $(DFLAGS) $(CCFLAGS_COLD) -o $@
+
+doom/d32xr/p_telept.o: doom/d32xr/p_telept.c
+	$(CC) $< $(DFLAGS) $(CCFLAGS_COLD) -o $@
+
+doom/d32xr/p_switch.o: doom/d32xr/p_switch.c
+	$(CC) $< $(DFLAGS) $(CCFLAGS_COLD) -o $@
+
+doom/d32xr/p_doors.o: doom/d32xr/p_doors.c
+	$(CC) $< $(DFLAGS) $(CCFLAGS_COLD) -o $@
 
 doom/src/i_video.o: doom/src/i_video.c
 	$(CC) $< $(DFLAGS) $(CCFLAGS_OPT) -DSATURN_PERF_ROWS $(DIVLUT_DEFS) -o $@
@@ -194,12 +270,16 @@ doom/src/d_main.o: doom/src/d_main.c
 doom/src/saturn_dsp.o: doom/src/saturn_dsp.c
 	$(CC) $< $(DFLAGS) $(CCFLAGS) -DSATURN_DSP_OFF -o $@
 
+# i_wad.c: WAD/cart/CD loading - load-time and CD-bound, so cold -Os too
+# (2026-11-22: bug-fix round needed ~1 KB back under 0x060C0000).
 doom/src/i_wad.o: doom/src/i_wad.c
-	$(CC) $< $(DFLAGS) $(CCFLAGS_OPT) -o $@
+	$(CC) $< $(DFLAGS) $(CCFLAGS_COLD) -o $@
 
 doom/src/d32xr_stubs.o: doom/src/d32xr_stubs.c
 	$(CC) $< $(DFLAGS) $(CCFLAGS_OPT) $(DIVLUT_DEFS) -ffixed-r2 -ffixed-r3 -ffixed-r6 -ffixed-r7 -o $@
 doom/src/saturn_draw.o: doom/src/saturn_draw.s
+	$(CC) $< $(DFLAGS) -c -o $@
+doom/src/saturn_hw_asm.o: doom/src/saturn_hw_asm.s
 	$(CC) $< $(DFLAGS) -c -o $@
 
 # Replace the jo_engine_makefile's broken `$(TARGET2):` rule.
