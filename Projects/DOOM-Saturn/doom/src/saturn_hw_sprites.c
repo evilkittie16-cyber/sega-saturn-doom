@@ -61,6 +61,11 @@ static void HW_RenderPlayerWeapon(void)
            ? HW_FastLightRow(sectors[secnum].lightlevel, 0) : 0;
         if (st->frame & FF_FULLBRIGHT)
             sh = 0;
+        /* partial invisibility: the gun is drawn fuzzy too (vanilla
+         * R_DrawPSprite, blinking out over the last 4 s like d32xr) */
+        if (p->powers[pw_invisibility] > 4*32 / 2
+            || (p->powers[pw_invisibility] & 4))
+            sh |= 0x40;
         pw = (w + 7) & ~7;
         xA = x1;
         xB = x1 + pw - 1;
@@ -383,6 +388,8 @@ static HW_NOINLINE HW_HOT_O2 int HW_SprQueue_C(sector_t *sec, int subnum, hw_sec
                             {
                                 shade = (st->frame & FF_FULLBRIGHT)
                                       ? 0 : HW_FastLightRow(sec->lightlevel, cz >> FRACBITS);
+                                if (mo->flags & MF_SHADOW)
+                                    shade |= 0x40;      /* mesh silhouette (Saturn_Vdp1Spr_Add) */
                                 if (spr_count < 32)
                                 {
                                     spr_queue[spr_count].cz     = cz;
@@ -423,6 +430,7 @@ _Static_assert(sizeof(spritedef_t) == 4 && offsetof(spritedef_t, firstframe) == 
 _Static_assert(sizeof(*spritelumps) == 2 && sizeof(firstsprite) == 2 && sizeof(numsprites) == 2, "sprq: lumps");
 _Static_assert(offsetof(mobj_t, z) == 8, "sprq: mobj z");
 _Static_assert(offsetof(mobj_t, angle) == 68, "sprq: mobj angle");
+_Static_assert(offsetof(mobj_t, flags) == 60 && MF_SHADOW == 0x40000, "sprq: mobj flags / MF_SHADOW");
 _Static_assert(sizeof(((sector_t *)0)->lightlevel) == 1, "sprq: lightlevel (uint8_t)");
 _Static_assert(sizeof(saturn_view_cy) == 4 && sizeof(saturn_view_h) == 4, "sprq: view globals");
 _Static_assert(HW_VIEW_CX == 160 && HW_VIEW_W == 320, "sprq: view consts");

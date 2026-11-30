@@ -8269,6 +8269,14 @@ _hw_asm_sprq:
 	mov.b	@(r0,r1),r2
 	extu.b	r2,r2			! shade
 .Lsq_shade:
+	mov.l	@(60,r12),r1		! mo->flags
+	shlr16	r1
+	mov	#4,r0			! MF_SHADOW >> 16
+	tst	r0,r1
+	bt	.Lsq_noshadow
+	mov	#64,r0
+	or	r0,r2			! shade |= 0x40: mesh silhouette
+.Lsq_noshadow:
 	mov	r2,r0
 	mov.w	r0,@(16,r10)		! shade
 	mov.l	@(28,r15),r0

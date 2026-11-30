@@ -3140,8 +3140,14 @@ int hw_w2_SprAdd(int scache, int xA, int xB, int yt, int yb, int srcrow, int row
     if (rows <= 0)
         return 0;
     srca += (srcrow * pw) / 8;
+    uint32_t mesh = 0;
+    if (shade & 0x40)           /* MF_SHADOW: mesh silhouette (see saturn_vdp1.c) */
+    {
+        mesh  = 0x0100u;
+        shade = 31;
+    }
     int k = saturn_shade_bank[(shade < 0) ? 0 : ((shade > 31) ? 31 : shade)];
-    uint32_t pmod = ((PMOD_WALL & ~0x0040u) | PMOD_CLIP_IN) & 0xFFFFu;
+    uint32_t pmod = (((PMOD_WALL & ~0x0040u) | PMOD_CLIP_IN) & 0xFFFFu) | mesh;
     uint32_t colr = ((uint32_t)k << 8) & 0xFFFFu;
     uint32_t size = (((uint32_t)pw / 8u) << 8) | ((uint32_t)rows & 0xFFu);
     if (saturn_cmd_m_count < CMDBUF_M_CAP)

@@ -2328,9 +2328,18 @@ int Saturn_Vdp1Spr_Add(int scache, int xA, int xB, int yt, int yb,
     if (rows <= 0)
         return 0;
     srca += (srcrow * pw) / 8;
+    /* shade bit 0x40 = MF_SHADOW (spectre / invisible): a near-black
+     * VDP1 mesh (checkerboard) silhouette, the Saturn stand-in for
+     * vanilla's fuzz column (which darkens what is behind it). */
+    uint32_t mesh = 0;
+    if (shade & 0x40)
+    {
+        mesh  = 0x0100u;    /* CMDPMOD MESH */
+        shade = 31;
+    }
     k = saturn_shade_bank[(shade < 0) ? 0 : ((shade > 31) ? 31 : shade)];
 
-    uint32_t pmod = ((PMOD_WALL & ~0x0040u) | PMOD_CLIP_IN) & 0xFFFFu;
+    uint32_t pmod = (((PMOD_WALL & ~0x0040u) | PMOD_CLIP_IN) & 0xFFFFu) | mesh;
     uint32_t colr = ((uint32_t)k << 8) & 0xFFFFu;
     uint32_t size = (((uint32_t)pw / 8u) << 8) | ((uint32_t)rows & 0xFFu);
 

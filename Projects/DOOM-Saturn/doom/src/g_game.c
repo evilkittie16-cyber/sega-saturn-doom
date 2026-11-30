@@ -180,6 +180,16 @@ void Saturn_G_InitNew(int skill, int episode, int map)
         song[5] = (char)('0' + (map >= 1 && map <= 9 ? map : 1));
         Saturn_Music_PlayByName(song, 1);
     }
+
+#if defined(SATURN_TEST_SHADOW) && SATURN_TEST_SHADOW
+    /* test build: every thing is a spectre (checks the mesh sprite path) */
+    {
+        mobj_t *mo;
+        for (mo = mobjhead.next; mo != (mobj_t *)&mobjhead; mo = mo->next)
+            if (mo->type != MT_PLAYER)
+                mo->flags |= MF_SHADOW;
+    }
+#endif
 }
 
 #ifndef SATURN_BENCH
