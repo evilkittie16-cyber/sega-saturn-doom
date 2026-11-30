@@ -277,6 +277,7 @@ int Saturn_Menu_Run(int *out_episode, int *out_skill, int *out_demo)
         s_title_patch = Saturn_CachePatchBig("TITLEPIC");
     Saturn_BootRec(5);
 
+
     menu_wait_release();
 
     for (;;)

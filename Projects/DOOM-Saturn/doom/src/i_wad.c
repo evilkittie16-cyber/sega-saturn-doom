@@ -700,8 +700,11 @@ int Saturn_CartInit(void)
      * the Saroo's flash window: garbage data, and cart writes into
      * someone else's address space. Only Sega DRAM cart IDs may be
      * driven â€” everything else is treated as NO CART (all-CD mode). */
-    if (cart_id != CART_ID_BYTE_4M && cart_id != CART_ID_BYTE_1M &&
-        cart_id != 0x1A && cart_id != 0xDA)
+    /* 2026-11-30 (user): the game runs on the 4 MB RAM cartridge only
+     * (plus a SAROO's extra 8 MB above it). 1 MB carts (0x5A/0x1A/0xDA)
+     * are no longer driven: no usable cart -> the title shows "4MB RAM
+     * CARTRIDGE REQUIRED" (saturn_menu.c). */
+    if (cart_id != CART_ID_BYTE_4M)
         return 0;
 
     /* ALL init writes go ONLY with the 1 MB DRAM cart. The user's
@@ -718,8 +721,7 @@ int Saturn_CartInit(void)
      * probe with NO register write - the Saroo answers it and never gets
      * the writes - and only if the RAM does not answer (Action Replay Pro:
      * real DRAM, reads 0xFFFF until enabled) the same setup is applied. */
-    if (cart_id == CART_ID_BYTE_1M || cart_id == 0x1A || cart_id == 0xDA ||
-        !cart_quick_probe(CART_RAM_UNC))
+    if (!cart_quick_probe(CART_RAM_UNC))
     {
         cart_setup_written = 1;
         *CART_INIT_ADDR = 0x0001;
@@ -742,10 +744,7 @@ int Saturn_CartInit(void)
      * a size that is not there. Only bank 0 is used: everything this file
      * places on a small cart (directory, hot lumps, the record slot) sits
      * below 512 KB anyway. Bank 1 stays unused. */
-    if (cart_id == CART_ID_BYTE_1M || cart_id == 0x1A || cart_id == 0xDA)
-        size = 512UL * 1024UL;
-    else
-        size = (unsigned)CART_RAM_SIZE_4M;   /* assume 4 MB on any other id */
+    size = (unsigned)CART_RAM_SIZE_4M;
 
     cart_total_bytes = size;
     saturn_cart_size = size;
@@ -896,6 +895,13 @@ int Saturn_CartInit(void)
         }
 #endif
     }
+
+#if !SATURN_CART_CLAMP_1MB
+    /* 4 MB only (2026-11-30): a cart the march found smaller, or
+     * mirroring below 4 MB, is not used at all. */
+    if (cart_real_bytes < (unsigned)CART_RAM_SIZE_4M)
+        return cart_demote(saturn_cart_rw_point ? saturn_cart_rw_point : 13);
+#endif
 
 #if SATURN_CART_XRAM
     /* SAROO XRAM: only on a fully verified 4 MB cart that needed no setup

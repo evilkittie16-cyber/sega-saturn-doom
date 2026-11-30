@@ -111,7 +111,26 @@ void    jo_main(void)
     jo_core_init(JO_COLOR_Black);
     jo_core_add_vblank_callback(boot_vbl_tick);
 
-    (void)Saturn_CartInit();
+    /* 2026-11-30 (user): the 4 MB RAM cartridge is required (a SAROO in
+     * RAM-cart mode counts; its extra 8 MB is still used). Without one -
+     * no cart, a 1 MB cart, or a cart that fails the checks - stop here
+     * with the reason instead of crashing later in the WAD/zone setup. */
+    if (!Saturn_CartInit())
+    {
+        static const char hex[] = "0123456789ABCDEF";
+        char id[16] = "CART ID: 00";
+        id[9]  = hex[(saturn_cart_id_seen >> 4) & 0xF];
+        id[10] = hex[saturn_cart_id_seen & 0xF];
+        jo_clear_screen();
+        jo_printf(6, 10, "THIS GAME REQUIRES THE");
+        jo_printf(6, 12, "SEGA 4MB RAM CARTRIDGE");
+        jo_printf(6, 15, "TURN THE SATURN OFF,");
+        jo_printf(6, 16, "INSERT IT AND TRY AGAIN");
+        jo_printf(6, 19, id);
+        if (saturn_cart_probe_failed)
+            jo_printf(6, 20, "CART CHECK FAILED: %d", saturn_cart_rw_point);
+        for (;;) { }
+    }
     saturn_dsp_ok = Saturn_DspProbe();
 
     /* Real boot: WAD load -> Z zone -> Menu -> Level loop. Never
