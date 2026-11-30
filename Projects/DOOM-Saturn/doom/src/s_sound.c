@@ -56,6 +56,11 @@ typedef struct {
 
 static sat_sfx_entry_t s_sfx_cache[NUMSFX];
 static int             s_sound_inited = 0;
+static uint32_t        s_sram_top = SCSP_RAM_LIMIT;  /* first free sound RAM byte above the sfx */
+
+void Saturn_Music_Init(void);
+void Saturn_Music_Stop(void);
+int  Saturn_Music_PlayByName(const char *name, int looping);
 
 /* Active channel tracking (slots 0..7) */
 static const void  *s_chan_origin[SAT_SFX_CHANNELS];
@@ -345,7 +350,16 @@ void S_Init(void)
         sram_cursor = aligned_cursor + (uint32_t)out_samples + 2u;
     }
 
+    s_sram_top = sram_cursor;
     s_sound_inited = 1;
+
+    /* FM music (saturn_music.c): waveforms + song above the sfx */
+    Saturn_Music_Init();
+}
+
+int S_SoundRamTop(void)
+{
+    return (int)s_sram_top;
 }
 
 static void scsp_reap_finished_voices(unsigned int now_vbl)
@@ -644,10 +658,22 @@ void S_StopSound(void *origin)
 
 void S_StartSong(int musiclump, int looping, int cdtrack)
 {
-    (void)musiclump; (void)looping; (void)cdtrack;
+    char name[9];
+    (void)cdtrack;
+    if (musiclump < 0)
+        return;
+    D_memcpy(name, W_GetNameForNum(musiclump), 8);
+    name[8] = 0;
+    Saturn_Music_PlayByName(name, looping);
 }
 
-void S_StopSong(void) { }
+void S_StartSongByName(const char *name, int looping, int cdtrack)
+{
+    (void)cdtrack;
+    Saturn_Music_PlayByName(name, looping);
+}
+
+void S_StopSong(void) { Saturn_Music_Stop(); }
 
 void S_RestartSounds(void) { }
 

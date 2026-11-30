@@ -1137,6 +1137,12 @@ static void saturn_vblank_callback(void)
         = saturn_vbl_count;
     saturn_nbg0_flip_vblank();
 
+    /* FM music sequencer, 140 Hz MUS clock (saturn_music.c) */
+    {
+        extern void Saturn_Music_VBlank(void);
+        Saturn_Music_VBlank();
+    }
+
     /* Jo Engine v2026.1 polls SMPC INTBACK on every VBlank-OUT automatically. */
 
     /* r82 A/B: INSTRUMENTATION STRIPPED FROM THE ISR. The user

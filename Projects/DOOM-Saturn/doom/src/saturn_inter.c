@@ -43,6 +43,7 @@ extern int saturn_leveltime;
 /* saturn_vgl.c — sliced big-patch cache (WIMAP* are 68 KB) */
 extern void *Saturn_CachePatchBig(const char *name);
 extern void  S_StartSound(void *origin, int sfx_id);
+extern int   Saturn_Finale_Has(int episode);   /* saturn_finale.c */
 
 /* ---- shift-subtract unsigned divide (the SH-2 divide-stub ledger) */
 static unsigned udiv32(unsigned a, unsigned b)
@@ -444,6 +445,13 @@ int Saturn_Inter_Run(int episode, int map, int secretexit)
 
             I_FinishUpdate();
 
+            if (stats_done && press && next == 0 && Saturn_Finale_Has(episode))
+            {
+                /* vanilla: the last map's stats go straight to the
+                 * finale text screen (d_main.c runs Saturn_Finale_Run) */
+                inter_wait_release();
+                break;
+            }
             if (stats_done && press)
             {
                 stage = 1;

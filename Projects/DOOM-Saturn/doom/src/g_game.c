@@ -170,6 +170,16 @@ void Saturn_G_InitNew(int skill, int episode, int map)
 #if !defined(SATURN_BISECT) || SATURN_BISECT != 2
     Saturn_P_SetupLevel(episode, map, skill);
 #endif
+
+    /* Level music (saturn_music.c). Same song already playing (restart,
+     * death) keeps running. */
+    {
+        extern int Saturn_Music_PlayByName(const char *name, int looping);
+        char song[9] = "D_E1M1";
+        song[3] = (char)('0' + (episode >= 1 && episode <= 9 ? episode : 1));
+        song[5] = (char)('0' + (map >= 1 && map <= 9 ? map : 1));
+        Saturn_Music_PlayByName(song, 1);
+    }
 }
 
 #ifndef SATURN_BENCH

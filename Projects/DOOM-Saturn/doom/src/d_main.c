@@ -726,8 +726,20 @@ void D_DoomMain(void)
             if (g_win32_test_mode)
                 skip_menu = 1;
 #endif
+#if defined(SATURN_TEST_FINALE) && SATURN_TEST_FINALE
+            {
+                /* test build: the E1 finale straight after boot */
+                extern void Saturn_Finale_Run(int episode);
+                Saturn_Finale_Run(1);
+                Z_FreeTags(mainzone);
+            }
+#endif
             if (!skip_menu)
+            {
+                extern int Saturn_Music_PlayByName(const char *name, int looping);
+                Saturn_Music_PlayByName("D_INTRO", 0);   /* title tune, plays once */
                 act = Saturn_Menu_Run(&saturn_episode, &saturn_skill, &demo_num);
+            }
         }
 #endif
         /* UI-OFF BISECT: fall straight through with the defaults
@@ -853,7 +865,9 @@ void D_DoomMain(void)
             {
                 extern int Saturn_Inter_Run(int episode, int map,
                                             int secretexit);
+                extern int Saturn_Music_PlayByName(const char *name, int looping);
 
+                Saturn_Music_PlayByName("D_INTER", 1);
                 next = Saturn_Inter_Run(saturn_episode, saturn_map,
                                         saturn_secret_exit);
             }
@@ -862,7 +876,15 @@ void D_DoomMain(void)
             Z_FreeTags(mainzone);
 
             if (next == 0)
-                break;              /* episode finished -> title menu */
+            {
+                /* episode finished: the finale text + end picture
+                 * (saturn_finale.c), then the title menu */
+                extern void Saturn_Finale_Run(int episode);
+
+                Saturn_Finale_Run(saturn_episode);
+                Z_FreeTags(mainzone);
+                break;
+            }
 
             saturn_map = next;
             {
@@ -875,6 +897,10 @@ void D_DoomMain(void)
         }
 
         saturn_game_started = 0;
+        {
+            extern void Saturn_Music_Stop(void);
+            Saturn_Music_Stop();   /* quit to title / episode over */
+        }
         Z_FreeTags(mainzone);      /* free THIS level before the menu */
     }
 }
