@@ -146,6 +146,13 @@ static void hud_msg_render(const char *m)
     hud_msg_upload = 1;
 }
 
+/* 2D pages (automap): the message straight into I_VideoBuffer. */
+void Saturn_HUD_PrintMessage2D(void)
+{
+    if (hud_msg_left > 0 && hud_msg)
+        Saturn_Print(2, 2, hud_msg);
+}
+
 void Saturn_HUD_EmitMessage(void)
 {
     if (hud_msg_left <= 0 || !hud_msg || hud_msg_pw <= 0)

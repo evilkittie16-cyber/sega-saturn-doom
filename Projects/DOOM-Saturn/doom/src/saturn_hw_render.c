@@ -574,6 +574,13 @@ static HW_NOINLINE HW_HOT_O2 void HW_RenderSubsector_Body(int subnum, int fully_
     int secnum = subsectors[subnum].sector;
     if ((unsigned)secnum >= HW_MAX_AP_SECTORS || saturn_visit_count >= CMDBUF_MAX_VISIT)
         return;
+    {
+        /* automap: this subsector has been seen (saturn_automap.c; uncached
+         * byte store so both CPUs' marks reach the master's reader) */
+        extern uint8_t saturn_am_seen[2048];
+        if ((unsigned)subnum < 2048u)
+            ((volatile uint8_t *)((uintptr_t)saturn_am_seen | 0x20000000u))[subnum] = 1;
+    }
     hw_sec_fast_t *sf = &hw_sec_fast[secnum];
 #if HW_SUBMAX
     unsigned int   sp_v = saturn_vbl_count;

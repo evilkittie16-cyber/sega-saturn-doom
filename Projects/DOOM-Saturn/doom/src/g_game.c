@@ -156,6 +156,10 @@ void Saturn_G_InitNew(int skill, int episode, int map)
     totalsecret = 0;
     saturn_leveltime = 0;
     saturn_level_gen++;     /* per-level caches (e.g. saturn_hw_walls.c plane punch) rebuild */
+    {
+        extern void Saturn_AM_LevelStart(void);
+        Saturn_AM_LevelStart(); /* automap: nothing seen yet, map down */
+    }
 
     /* Level setup with the correct lump name. */
     {
@@ -241,10 +245,27 @@ void Saturn_G_Ticker(void)
 
         if (!gamepaused)
         {
+            extern void Saturn_AM_Toggle(void);
+            extern int  Saturn_AM_Ticker(int edges);
+
             if (edges & BT_PAUSE)
             {
                 gamepaused = 1;
                 Saturn_Pause_Init();
+            }
+            else
+            {
+                /* automap: Z toggles; while up, X/Y zoom instead of
+                 * changing weapons (masked out of this tic) */
+                int mask;
+                if (edges & BT_AUTOMAP)
+                    Saturn_AM_Toggle();
+                mask = Saturn_AM_Ticker(edges);
+                if (mask)
+                {
+                    p->ticbuttons    &= ~mask;
+                    p->oldticbuttons &= ~mask;
+                }
             }
         }
         else
@@ -312,6 +333,19 @@ void Saturn_G_Display(void)
         Saturn_HUD_Draw();
         Saturn_Pause_Draw();
         return;
+    }
+    {
+        /* automap up: no 3D frame, a 2D NBG0 page like the pause menu */
+        extern int  saturn_automap;
+        extern void Saturn_AM_Drawer(void);
+        extern void Saturn_Vdp1_Enter2D(void);
+        if (saturn_automap)
+        {
+            Saturn_Vdp1_Enter2D();
+            Saturn_HUD_Draw();
+            Saturn_AM_Drawer();
+            return;
+        }
     }
     saturn_game_started = 1;
 #if SATURN_BENCH
