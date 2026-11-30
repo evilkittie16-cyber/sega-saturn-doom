@@ -2195,6 +2195,37 @@ void I_SetPalette(const byte *palette)
 #endif
 }
 
+/* Invulnerability (2026-11-30): vanilla draws the view through the fixed
+ * INVERSECOLORMAP (COLORMAP row 32) at every light level. Every CRAM bank
+ * gets palette[COLORMAP[32][i]], so all distance shades collapse to the
+ * one inverse-gray ramp. Bank 0 is shared with NBG0 (status bar), which
+ * goes inverse too: there is no spare bank to keep it apart. I_SetPalette
+ * puts everything back. Does not touch saturn_palette16. */
+void Saturn_SetPaletteInverse(const byte *palette)
+{
+#if SATURN_VDP2_FB
+    const byte              *cm = Saturn_Colormap();
+    volatile unsigned short *cram;
+    int                      i, k;
+
+    if (!palette || !cm || !saturn_fb_live)
+        return;
+    cram = (volatile unsigned short *)SATURN_FB_CRAM;
+    cm  += 32 * 256;
+    for (i = 0; i < 256; i++)
+    {
+        const byte    *rgb = palette + cm[i] * 3;
+        unsigned short c   = JO_COLOR_RGB(rgb[0], rgb[1], rgb[2]);
+
+        for (k = 0; k < 8; k++)
+            cram[(k << 8) + i] = c;
+    }
+    saturn_cram_stage_dirty = 0;
+#else
+    (void)palette;
+#endif
+}
+
 /* Shaded CRAM banks for the VDP1 wall quads (2026-09-07). CRAM total is
  * 4 KB = 8 banks of 256; bank 0 stays the raw palette (NBG0 + the HUD
  * glyph channel), banks 1..7 = palette[COLORMAP[saturn_bank_row[k]][i]]

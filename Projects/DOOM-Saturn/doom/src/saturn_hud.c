@@ -96,25 +96,104 @@ static void hud_patch(int x, int y, const void *patch);
  * literal re-triggers), hold it on screen HU_MSGTIME render frames,
  * then fade out by simply stopping. Drawn with Saturn_Print (the
  * WAD's red STCFN HU font; lowercase folds onto uppercase). */
-#define HU_MSGTIME   100
+/* Held for vanilla's HU_MSGTIMEOUT (4*TICRATE = 4 s), timed in vblanks
+ * so it does not shrink as the frame rate rises (it used to be 100
+ * rendered frames: 4 s at 25 fps, 2.2 s at 45). Paused time freezes it. */
+#define HU_MSGVBLS   240
+extern volatile unsigned int saturn_vbl_count;
 static const char *hud_msg;
-static int         hud_msg_tics;
+static int         hud_msg_left;            /* vblanks still to show */
+static unsigned    hud_msg_vbl;
 
 static void hud_message(player_t *p)
 {
-    const char *m = p->message;
+    const char *m   = p->message;
+    unsigned    now = saturn_vbl_count;
+    unsigned    dv  = now - hud_msg_vbl;
 
+    hud_msg_vbl = now;
+    if (dv > 30)
+        dv = 30;                    /* a long stall/pause eats at most 0.5 s */
     if (m)
     {
         p->message   = NULL;        /* consumed (vanilla HU_Ticker) */
         hud_msg      = m;
-        hud_msg_tics = HU_MSGTIME;
+        hud_msg_left = HU_MSGVBLS;
+        dv = 0;
     }
-    if (hud_msg_tics > 0 && hud_msg)
+    if (hud_msg_left > 0 && hud_msg)
     {
-        hud_msg_tics--;
+        hud_msg_left -= (int)dv;
         Saturn_Print(2, 2, hud_msg);
     }
+}
+
+/* ---- palette flashes (2026-11-30) ----
+ * d32xr's R_Setup palette block (MARS path) was never compiled, so the
+ * damage / pickup / radiation-suit / berserk tints and the
+ * invulnerability inverse view never showed. Same choice as vanilla
+ * ST_doPaletteStuff, counters in d32xr's 15 Hz world units:
+ *   red   1..8   damagecount (or the berserk fade, if bigger)
+ *   gold  9..12  bonuscount
+ *   green 13     radiation suit (blinks out in the last 4 s)
+ *   inverse      invulnerability (fixed COLORMAP row 32)
+ * I_SetPalette only runs when the choice changes (it rewrites all 8 CRAM
+ * banks, ~2K halfwords). */
+#define HUD_PAL_INVERSE  100
+extern byte *saturn_playpal;                       /* d_main.c, 14 x 768 */
+extern void  I_SetPalette(const byte *palette);
+extern void  Saturn_SetPaletteInverse(const byte *palette);
+static int   hud_curpal = -1;
+
+void Saturn_HUD_ResetPalette(void)
+{
+    if (hud_curpal != 0 && saturn_playpal)
+        I_SetPalette(saturn_playpal);
+    hud_curpal = 0;
+}
+
+static void hud_palette(player_t *p)
+{
+    int pal = 0;
+    int cnt = p->damagecount;
+
+    if (!saturn_playpal)
+        return;
+    if (p->powers[pw_strength])
+    {
+        /* vanilla 12 - (str >> 6) at 35 Hz; str counts at 15 Hz here */
+        int bzc = 12 - ((p->powers[pw_strength] * 37) >> 10);
+        if (bzc > cnt)
+            cnt = bzc;
+    }
+
+    if (p->powers[pw_invulnerability] > 60
+        || (p->powers[pw_invulnerability] & 4))
+        pal = HUD_PAL_INVERSE;
+    else if (cnt > 0)
+    {
+        pal = (cnt + 7) >> 3;
+        if (pal > 7)
+            pal = 7;
+        pal += 1;
+    }
+    else if (p->bonuscount)
+    {
+        pal = (p->bonuscount + 7) >> 3;
+        if (pal > 3)
+            pal = 3;
+        pal += 9;
+    }
+    else if (p->powers[pw_ironfeet] > 60 || (p->powers[pw_ironfeet] & 4))
+        pal = 13;
+
+    if (pal == hud_curpal)
+        return;
+    hud_curpal = pal;
+    if (pal == HUD_PAL_INVERSE)
+        Saturn_SetPaletteInverse(saturn_playpal);
+    else
+        I_SetPalette(saturn_playpal + pal * 768);
 }
 
 void Saturn_HUD_Init(void)
@@ -484,6 +563,7 @@ void Saturn_HUD_Draw(void)
         return;
 
     hud_face_frame++;
+    hud_palette(p);
 
     int i;
     int health = p->health;

@@ -232,6 +232,7 @@ int EV_DoLockedDoor(line_t* line, vldoor_e type, mobj_t* thing)
 		{
 			S_StartSound(thing, sfx_oof);
 			stbar[pnum].tryopen[it_bluecard] = true;
+			player->message = "You need a blue key to activate this object";
 			return 0;
 		}
 		break;
@@ -241,6 +242,7 @@ int EV_DoLockedDoor(line_t* line, vldoor_e type, mobj_t* thing)
 		{
 			S_StartSound(thing, sfx_oof);
 			stbar[pnum].tryopen[it_redcard] = true;
+			player->message = "You need a red key to activate this object";
 			return 0;
 		}
 		break;
@@ -250,6 +252,7 @@ int EV_DoLockedDoor(line_t* line, vldoor_e type, mobj_t* thing)
 		{
 			S_StartSound(thing, sfx_oof);
 			stbar[pnum].tryopen[it_yellowcard] = true;
+			player->message = "You need a yellow key to activate this object";
 			return 0;
 		}
 		break;
@@ -288,6 +291,7 @@ void EV_VerticalDoor (line_t *line, mobj_t *thing)
 			{
 				S_StartSound(thing,sfx_oof);
 				stbar[pnum].tryopen[it_bluecard] = true;
+				player->message = "You need a blue key to open this door";
 				return;
 			}
 			break;
@@ -299,6 +303,7 @@ void EV_VerticalDoor (line_t *line, mobj_t *thing)
 			{
 				S_StartSound(thing,sfx_oof);
 				stbar[pnum].tryopen[it_yellowcard] = true;
+				player->message = "You need a yellow key to open this door";
 				return;
 			}
 			break;
@@ -310,6 +315,7 @@ void EV_VerticalDoor (line_t *line, mobj_t *thing)
 			{
 				S_StartSound(thing,sfx_oof);
 				stbar[pnum].tryopen[it_redcard] = true;
+				player->message = "You need a red key to open this door";
 				return;
 			}
 			break;

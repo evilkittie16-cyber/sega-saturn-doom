@@ -336,6 +336,8 @@ static void saturn_bisect_park(int level)
 }
 #endif
 
+byte *saturn_playpal;      /* all 14 PLAYPAL palettes (saturn_hud.c flashes) */
+
 void D_DoomMain(void)
 {
     byte   *playpal;
@@ -531,6 +533,10 @@ void D_DoomMain(void)
      * color. PLAYPAL is sync-copied into cart at I_WadBase time, so
      * this read doesn't race the background fill. */
     playpal = (byte *)W_CacheLumpName("PLAYPAL", PU_STATIC);
+    {
+        extern byte *saturn_playpal;
+        saturn_playpal = playpal;   /* saturn_hud.c palette flashes */
+    }
 #ifdef SATURN_WIN32
     printf("D_DoomMain: PLAYPAL cached at %p. Setting palette\n", playpal); fflush(stdout);
 #endif
@@ -851,6 +857,12 @@ void D_DoomMain(void)
             int next;
 
             D_DoomLoop();
+
+            {
+                /* leave no damage/bonus tint on the intermission/menu */
+                extern void Saturn_HUD_ResetPalette(void);
+                Saturn_HUD_ResetPalette();
+            }
 
             if (!saturn_level_done)
                 break;              /* quit-to-title (or demo end) */
