@@ -734,9 +734,9 @@ void D_DoomMain(void)
 #endif
 #if defined(SATURN_TEST_FINALE) && SATURN_TEST_FINALE
             {
-                /* test build: the E1 finale straight after boot */
+                /* test build: episode N's finale straight after boot */
                 extern void Saturn_Finale_Run(int episode);
-                Saturn_Finale_Run(1);
+                Saturn_Finale_Run(SATURN_TEST_FINALE);
                 Z_FreeTags(mainzone);
             }
 #endif

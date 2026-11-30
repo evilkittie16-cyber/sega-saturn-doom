@@ -103,6 +103,7 @@ unsigned int saturn_level_gen = 0;   /* ++ at every level load */
  * saturn_demo.c set it before calling; the first InitNew clears it. */
 int saturn_new_game = 1;
 int saturn_warp_keep_resp = 0;       /* next Saturn_WarpToLevel keeps playersresp */
+int saturn_didsecret = 0;            /* E*M9 reached this episode (intermission splat) */
 
 void Saturn_G_InitNew(int skill, int episode, int map)
 {
@@ -131,7 +132,10 @@ void Saturn_G_InitNew(int skill, int episode, int map)
         players[i].itemcount   = 0;
         players[i].secretcount = 0;
         if (saturn_new_game)
+        {
             P_ResetResp(&players[i]);   /* fresh game: 100 hp, pistol, 50 */
+            saturn_didsecret = 0;
+        }
     }
     saturn_new_game = 0;
     playeringame[0] = true;

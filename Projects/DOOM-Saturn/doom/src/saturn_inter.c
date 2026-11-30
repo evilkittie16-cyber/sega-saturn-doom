@@ -281,6 +281,7 @@ int Saturn_Inter_Run(int episode, int map, int secretexit)
     extern void Saturn_Vdp1_Enter2D(void);
     player_t *pl = &players[consoleplayer];
     int       next = next_map(episode, map, secretexit);
+    extern int saturn_didsecret;    /* g_game.c: E*M9 reached this episode */
     int       pct_k, pct_i, pct_s, secs, par;
     int       cnt_k = 0, cnt_i = 0, cnt_s = 0, cnt_t = 0, cnt_par = 0;
     int       stats_done = 0;
@@ -292,6 +293,9 @@ int Saturn_Inter_Run(int episode, int map, int secretexit)
 
     /* Switch VDP1/VDP2 into full-screen 2D mode so 3D quads do not cover NBG0 */
     Saturn_Vdp1_Enter2D();
+
+    if (secretexit)
+        saturn_didsecret = 1;       /* vanilla G_DoCompleted: didsecret */
 
     pct_k = totalkills > 0
           ? (int)udiv32((unsigned)(pl->killcount * 100),
@@ -363,10 +367,18 @@ int Saturn_Inter_Run(int episode, int map, int secretexit)
             Saturn_DrawPatchFS(0, 0, wi_bg);
         if (wi_splat && episode <= 3)
         {
+            /* vanilla WI_drawShowNextLoc: finished maps 1..last, where
+             * leaving M9 counts as having reached the map before the
+             * rejoin point (E1M9 -> splats E1M1..M3, not M1..M8); the M9
+             * dot only once the secret level was reached this episode */
             int i;
-            int max_splat = (map <= 9) ? map : 9;
-            for (i = 0; i < max_splat; i++)
+            int last = (map == 9) ? next - 1 : map;
+            if (last > 8)
+                last = 8;
+            for (i = 0; i < last; i++)
                 draw_wi(lnodes[epi][i][0], lnodes[epi][i][1], wi_splat);
+            if (saturn_didsecret)
+                draw_wi(lnodes[epi][8][0], lnodes[epi][8][1], wi_splat);
         }
 
         if (stage == 0)
