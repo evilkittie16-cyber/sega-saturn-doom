@@ -30,6 +30,7 @@
 #define AM_PLAYER    4          /* white   */
 
 int saturn_automap = 0;                     /* 1 = map up */
+int saturn_am_reveal = 0;                   /* pause-menu cheat: draw every line */
 uint8_t saturn_am_seen[AM_MAXSUB];          /* 1 = drawn by the renderer (saturn_hw_render.c) */
 static int     am_scale_sh = 3;             /* map units >> sh = pixels... see am_px */
 static int     am_zoom = 2;                 /* 0..5: scale = 1/(2^(zoom+1)) */
@@ -201,7 +202,7 @@ void Saturn_AM_Drawer(void)
     am_cy = p->mo->y >> FRACBITS;
     am_sh = am_zoom + 1;
     (void)am_scale_sh;
-    allmap = p->powers[pw_allmap] != 0;
+    allmap = p->powers[pw_allmap] != 0 || saturn_am_reveal;
 
     for (i = 0; i < numlines; i++)
     {

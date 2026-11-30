@@ -644,7 +644,7 @@ void Saturn_HUD_Draw(void)
         if (stbar->specialFace != hc.last_special_face || hud_special_left <= 0)
             hud_special_left = 30;
         else if (--hud_special_left <= 0)
-            stbar->specialFace = f_faceleft;
+            stbar->specialFace = f_none;
     }
     else
     {
@@ -1368,12 +1368,11 @@ void Saturn_HUD_Draw(void)
                         dbg[dn++] = (char)('0' + ((saturn_episode >= 1 && saturn_episode <= 9) ? saturn_episode : 1));
                         dn = hud_tiny_tag(dbg, dn, 'M', saturn_map);
                         dbg[dn++] = ' ';
+                        /* no spaces between X/Y/Z/A: the row is 304 px (76
+                         * glyphs) and a negative Z clipped A's last digit */
                         dn = hud_tiny_signed_tag(dbg, dn, 'X', map_x);
-                        dbg[dn++] = ' ';
                         dn = hud_tiny_signed_tag(dbg, dn, 'Y', map_y);
-                        dbg[dn++] = ' ';
                         dn = hud_tiny_signed_tag(dbg, dn, 'Z', map_z);
-                        dbg[dn++] = ' ';
                         dn = hud_tiny_tag(dbg, dn, 'A', map_a);
                     }
                     dbg[dn] = 0;

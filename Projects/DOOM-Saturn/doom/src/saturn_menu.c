@@ -4,6 +4,7 @@
 #include "saturn.h"
 #include "i_video.h"
 #include "saturn_vgl.h"
+#include "r_local.h"   /* sprites[] (cheat: super shotgun only if its sprite exists) */
 
 /* saturn_demo.c — attract-demo availability probes */
 extern int Saturn_Demo_Available(void);
@@ -714,11 +715,87 @@ static void pause_slots_tick(int edges)
     }
 }
 
+/* Cheats (2026-11-30). d32xr's pad combos read ticrealbuttons, which this
+ * port never fills, so they could not fire. Here, in the pause menu: hold
+ * X + Y + Z, then press a direction:
+ *   UP    god mode on/off              (iddqd)
+ *   RIGHT all weapons, keys, ammo, armour  (idkfa)
+ *   DOWN  no clipping on/off           (idclip)
+ *   LEFT  automap shows the whole level on/off (iddt)
+ * While X+Y+Z are held the menu ignores the pad. 1 = chord held. */
+static int pause_cheats(void)
+{
+    static int prev_dir = 0;
+    extern int saturn_am_reveal;
+    const int  xyz = BT_PWEAPN | BT_NWEAPN | BT_AUTOMAP;
+    int        held = I_ReadControls();
+    int        dir, hit;
+    player_t  *p = &players[consoleplayer];
+
+    if ((held & xyz) != xyz)
+    {
+        prev_dir = 0;
+        return 0;
+    }
+    dir = held & (BT_MOVEUP | BT_MOVEDOWN | BT_MOVELEFT | BT_MOVERIGHT);
+    hit = dir & ~prev_dir;
+    prev_dir = dir;
+    if (!hit || !p->mo)
+        return 1;
+
+    if (hit & BT_MOVEUP)
+    {
+        p->cheats ^= CF_GODMODE;
+        if (p->cheats & CF_GODMODE)
+            p->health = p->mo->health = 100;
+        p->message = (p->cheats & CF_GODMODE) ? "degreelessness mode on"
+                                              : "degreelessness mode off";
+    }
+    else if (hit & BT_MOVERIGHT)
+    {
+        int i;
+        p->armorpoints = 200;
+        p->armortype   = 2;
+        for (i = 0; i < NUMCARDS; i++)
+            p->cards[i] = true;
+        for (i = 0; i < NUMWEAPONS; i++)
+            if (i != wp_supershotgun || sprites[SPR_SGN2].numframes > 0)
+                p->weaponowned[i] = true;
+        if (!p->backpack)
+        {
+            p->backpack = true;
+            for (i = 0; i < NUMAMMO; i++)
+                p->maxammo[i] *= 2;
+        }
+        for (i = 0; i < NUMAMMO; i++)
+            p->ammo[i] = p->maxammo[i];
+        p->message = "very happy ammo added";
+    }
+    else if (hit & BT_MOVEDOWN)
+    {
+        p->cheats   ^= CF_NOCLIP;
+        p->mo->flags = (p->cheats & CF_NOCLIP) ? (p->mo->flags | MF_NOCLIP)
+                                               : (p->mo->flags & ~MF_NOCLIP);
+        p->message = (p->cheats & CF_NOCLIP) ? "no clipping mode on"
+                                             : "no clipping mode off";
+    }
+    else if (hit & BT_MOVELEFT)
+    {
+        saturn_am_reveal ^= 1;
+        p->message = saturn_am_reveal ? "map revealed" : "map reveal off";
+    }
+    S_StartSound(0, sfx_itemup);
+    return 1;
+}
+
 void Saturn_Pause_Tick(int edges)
 {
     extern volatile int hw_ad_mode;     /* saturn_hw_render.c: 1 = adaptive detail */
 
     menu_frame++;
+
+    if (pause_cheats())
+        return;
 
     if (pause_slots)
     {

@@ -25,7 +25,8 @@ typedef enum {
 } sbf_e;
 
 typedef enum {
-    f_faceleft = 0,
+    f_none = 0,         /* Saturn 2026-11-30: 0 was f_faceleft, which made */
+    f_faceleft,         /* "look left" the same as "no special face"       */
     f_faceright,
     f_hurtbad,
     f_gotgat,
