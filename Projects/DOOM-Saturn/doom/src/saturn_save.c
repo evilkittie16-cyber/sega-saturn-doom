@@ -281,3 +281,93 @@ int Saturn_Save_Read(int slot)
     playersresp[0]  = r.resp;
     return 1;
 }
+
+/* ---- settings file "DOOMSAT_CF" (2026-11-30) ----
+ * Sound / music volume and the perf-HUD switch, so they survive a power
+ * cycle. Read once when the title menu first opens, written when the
+ * Options screen is left with something changed. */
+#define CFG_MAGIC  0x44434631u      /* 'DCF1' */
+typedef struct
+{
+    unsigned int  magic;
+    unsigned char sfx, music, quiet_hud, pad;
+    unsigned int  sum;
+} cfg_rec_t;
+
+static unsigned int cfg_sum(const cfg_rec_t *c)
+{
+    return c->magic ^ ((unsigned)c->sfx << 4) ^ ((unsigned)c->music << 12)
+         ^ ((unsigned)c->quiet_hud << 20) ^ 0x5A5A1234u;
+}
+
+static const unsigned char cfg_name[12] = "DOOMSAT_CF";
+
+void Saturn_Config_Load(void)
+{
+    extern int  saturn_sfx_volume, saturn_music_volume;
+    extern int  saturn_quiet_hud, saturn_show_fps;
+    extern void Saturn_Music_SetVolume(int vol);
+    unsigned char *data = (unsigned char *)BUP_DATA_ADDR;
+    unsigned char  name[12];
+    bup_dir_t      dir;
+    cfg_rec_t      c;
+    int            ok = 0;
+
+    D_memcpy(name, cfg_name, 12);
+    if (bup_begin()
+        && ((int (*)(unsigned int, unsigned char *, unsigned short, bup_dir_t *))BUP_FN(28))
+               (0, name, 1, &dir) > 0
+        && dir.datasize >= sizeof(c) && dir.datasize <= 1024
+        && ((int (*)(unsigned int, unsigned char *, volatile unsigned char *))BUP_FN(20))
+               (0, name, data) == 0)
+    {
+        D_memcpy(&c, data, sizeof(c));
+        ok = c.magic == CFG_MAGIC && c.sum == cfg_sum(&c)
+          && c.sfx <= 15 && c.music <= 15 && c.quiet_hud <= 1;
+    }
+    bup_end();
+    if (!ok)
+        return;
+    saturn_sfx_volume   = c.sfx;
+    saturn_music_volume = c.music;
+    saturn_quiet_hud    = c.quiet_hud;
+    saturn_show_fps     = !c.quiet_hud;
+    Saturn_Music_SetVolume(saturn_music_volume);
+}
+
+int Saturn_Config_Save(void)
+{
+    extern int saturn_sfx_volume, saturn_music_volume, saturn_quiet_hud;
+    unsigned char *data = (unsigned char *)BUP_DATA_ADDR;
+    bup_dir_t      dir;
+    cfg_rec_t      c;
+    int            ok;
+
+    D_memset(&c, 0, sizeof(c));
+    c.magic     = CFG_MAGIC;
+    c.sfx       = (unsigned char)saturn_sfx_volume;
+    c.music     = (unsigned char)saturn_music_volume;
+    c.quiet_hud = (unsigned char)(saturn_quiet_hud != 0);
+    c.sum       = cfg_sum(&c);
+
+    if (!bup_begin())
+    {
+        bup_end();
+        return 0;
+    }
+    D_memset(&dir, 0, sizeof(dir));
+    D_memcpy(dir.filename, cfg_name, 12);
+    {
+        static const char cm[] = "DOOM CFG";
+        int i;
+        for (i = 0; cm[i]; i++)
+            dir.comment[i] = (unsigned char)cm[i];
+    }
+    dir.language = 1;
+    dir.datasize = sizeof(c);
+    D_memcpy(data, &c, sizeof(c));
+    ok = ((int (*)(unsigned int, bup_dir_t *, volatile unsigned char *, unsigned char))BUP_FN(16))
+         (0, &dir, data, 0) == 0;
+    bup_end();
+    return ok;
+}

@@ -204,6 +204,8 @@ static void menu_step_map(int *ep, int *map, int dir)
 }
 
 static int menu_start_ep = 1;
+int        saturn_music_volume = 15;    /* 0..15, Options menu */
+extern void Saturn_Music_SetVolume(int vol);
 
 int Saturn_Menu_Run(int *out_episode, int *out_skill, int *out_demo)
 {
@@ -257,6 +259,17 @@ int Saturn_Menu_Run(int *out_episode, int *out_skill, int *out_demo)
         epi_show[1] = "M_EPI2";
         epi_show[2] = "M_EPI3";
         n_epi = 3;
+    }
+
+    {
+        /* settings file (saturn_save.c), once per power-on */
+        extern void Saturn_Config_Load(void);
+        static int cfg_loaded = 0;
+        if (!cfg_loaded)
+        {
+            cfg_loaded = 1;
+            Saturn_Config_Load();
+        }
     }
 
     Saturn_BootRec(4);
@@ -490,19 +503,39 @@ int Saturn_Menu_Run(int *out_episode, int *out_skill, int *out_demo)
             /* Item 3: Perf HUD */
             Saturn_Print(68, 116, (!saturn_quiet_hud || saturn_show_fps) ? "PERF HUD: ON" : "PERF HUD: OFF");
 
-            /* Item 4: Back */
-            Saturn_Print(68, 136, "BACK TO MAIN MENU");
+            /* Items 4/5: volumes 0..15 (vanilla snd_SfxVolume / snd_MusicVolume) */
+            {
+                extern int saturn_sfx_volume;
+                char v[24];
+                int  k = 0;
+                const char *s1 = "SOUND VOLUME: ";
+                while (*s1) v[k++] = *s1++;
+                if (saturn_sfx_volume >= 10) v[k++] = '1';
+                v[k++] = (char)('0' + saturn_sfx_volume % 10);
+                v[k] = 0;
+                Saturn_Print(68, 136, v);
+                k = 0;
+                s1 = "MUSIC VOLUME: ";
+                while (*s1) v[k++] = *s1++;
+                if (saturn_music_volume >= 10) v[k++] = '1';
+                v[k++] = (char)('0' + saturn_music_volume % 10);
+                v[k] = 0;
+                Saturn_Print(68, 156, v);
+            }
+
+            /* Item 6: Back */
+            Saturn_Print(68, 176, "BACK TO MAIN MENU");
 
             draw_skull(38, 50 + opt_cursor * 20);
 
             if (edges & BT_MOVEUP)
             {
                 if (--opt_cursor < 0)
-                    opt_cursor = 4;
+                    opt_cursor = 6;
             }
             if (edges & BT_MOVEDOWN)
             {
-                if (++opt_cursor >= 5)
+                if (++opt_cursor >= 7)
                     opt_cursor = 0;
             }
 
@@ -533,7 +566,23 @@ int Saturn_Menu_Run(int *out_episode, int *out_skill, int *out_demo)
                 saturn_quiet_hud ^= 1;
                 saturn_show_fps  = !saturn_quiet_hud;
             }
-            else if (opt_cursor == 4 && (edges & (BT_START | BT_ATTACK | BT_SPEED)))
+            else if (opt_cursor == 4 || opt_cursor == 5)
+            {
+                extern int saturn_sfx_volume;
+                int *vol = (opt_cursor == 4) ? &saturn_sfx_volume : &saturn_music_volume;
+                int  old = *vol;
+                if ((edges & (BT_MOVELEFT | BT_STRAFELEFT)) && *vol > 0)
+                    (*vol)--;
+                if ((edges & (BT_MOVERIGHT | BT_STRAFERIGHT)) && *vol < 15)
+                    (*vol)++;
+                if (*vol != old)
+                {
+                    if (opt_cursor == 5)
+                        Saturn_Music_SetVolume(saturn_music_volume);
+                    S_StartSound(0, sfx_stnmov);
+                }
+            }
+            else if (opt_cursor == 6 && (edges & (BT_START | BT_ATTACK | BT_SPEED)))
             {
                 state = MENU_STATE_MAIN;
                 menu_wait_release();
@@ -543,6 +592,25 @@ int Saturn_Menu_Run(int *out_episode, int *out_skill, int *out_demo)
             {
                 state = MENU_STATE_MAIN;
                 menu_wait_release();
+            }
+            if (state != MENU_STATE_OPTIONS)
+            {
+                /* leaving Options: keep changed settings in backup RAM */
+                extern int  saturn_sfx_volume;
+                extern int  Saturn_Config_Save(void);
+                static int  saved_sfx = 15, saved_mus = 15, saved_quiet = -1;
+                if (saved_quiet < 0)
+                    saved_quiet = 0;
+                if (saturn_sfx_volume != saved_sfx || saturn_music_volume != saved_mus
+                    || (saturn_quiet_hud != 0) != saved_quiet)
+                {
+                    if (Saturn_Config_Save())
+                    {
+                        saved_sfx   = saturn_sfx_volume;
+                        saved_mus   = saturn_music_volume;
+                        saved_quiet = saturn_quiet_hud != 0;
+                    }
+                }
             }
         }
         else if (state == MENU_STATE_LOAD)

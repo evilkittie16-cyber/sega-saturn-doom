@@ -389,6 +389,8 @@ static void scsp_reap_finished_voices(unsigned int now_vbl)
 #endif
 }
 
+int saturn_sfx_volume = 15;      /* 0..15, Options menu (saturn_menu.c) */
+
 static void scsp_trigger_voice(int ch, const sat_sfx_entry_t *e, int sfx_id, int vol, int sep)
 {
 #ifndef SATURN_WIN32
@@ -400,6 +402,11 @@ static void scsp_trigger_voice(int ch, const sat_sfx_entry_t *e, int sfx_id, int
 
     /* 1. Key-Off this slot first so the envelope generator resets cleanly */
     s[0x00 >> 1] = 0x1000u;
+
+    /* Options-menu sound volume (vanilla snd_SfxVolume 0..15) */
+    if (saturn_sfx_volume <= 0)
+        return;
+    vol = (vol * saturn_sfx_volume) / 15;
 
     /* 2. Convert DOOM volume (1..127) to SCSP Total Level attenuation (0..95) */
     if (vol > 127) vol = 127;
