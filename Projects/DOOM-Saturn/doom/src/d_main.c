@@ -811,7 +811,9 @@ void D_DoomMain(void)
              * saved at the exit latch. */
             extern int saturn_new_game;
 
-            saturn_new_game = 1;
+            /* act 2 = Load Game: saturn_save.c already put the saved
+             * loadout in playersresp[0]; keep it. */
+            saturn_new_game = (act == 2) ? 0 : 1;
         }
 #ifdef SATURN_WIN32
         printf("D_DoomMain: Calling Saturn_G_InitNew(skill=%d, ep=%d, map=%d)\n", saturn_skill, saturn_episode, saturn_map); fflush(stdout);

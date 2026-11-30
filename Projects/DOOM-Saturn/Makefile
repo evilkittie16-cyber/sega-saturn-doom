@@ -78,6 +78,7 @@ SRCS = main.c \
        doom/src/s_sound.c \
        doom/src/saturn_music.c \
        doom/src/saturn_finale.c \
+       doom/src/saturn_save.c \
        doom/src/d32xr_stubs.c \
        doom/d32xr/info.c \
        doom/d32xr/p_base.c \

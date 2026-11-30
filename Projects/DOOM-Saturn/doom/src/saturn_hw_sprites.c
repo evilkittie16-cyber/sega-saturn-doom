@@ -86,6 +86,12 @@ static void HW_RenderPlayerWeapon(void)
     }
     if (!ok)
         Saturn_Vdp1Wall_Restore(base);
+
+    {
+        /* pickup / key / save message line, on top of the gun */
+        extern void Saturn_HUD_EmitMessage(void);
+        Saturn_HUD_EmitMessage();
+    }
 }
 
 typedef struct {

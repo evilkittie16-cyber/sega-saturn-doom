@@ -105,6 +105,56 @@ static const char *hud_msg;
 static int         hud_msg_left;            /* vblanks still to show */
 static unsigned    hud_msg_vbl;
 
+/* The view is a VDP1 layer that covers NBG0 (I_VideoBuffer) everywhere
+ * above the status bar, so text printed into I_VideoBuffer there never
+ * showed. The message is rendered once into its own 8bpp strip (texel 0
+ * = transparent) and drawn as one VDP1 sprite after the gun
+ * (Saturn_HUD_EmitMessage, called from the HW weapon pass). */
+#define HU_MSG_W     320
+#define HU_MSG_ROWS  12
+static unsigned char hud_msg_pix[HU_MSG_W * HU_MSG_ROWS];
+static int           hud_msg_pw;            /* texture width, multiple of 8 */
+static int           hud_msg_upload;        /* new text not in VRAM yet */
+extern int  Saturn_Vdp1_HudText(const unsigned char *pix, int pw, int rows,
+                                int upload, int x, int y);
+extern int  saturn_view_w;
+
+static void hud_msg_render(const char *m)
+{
+    extern byte *I_VideoBuffer;
+    byte *saved = I_VideoBuffer;
+    int   w;
+
+    D_memset(hud_msg_pix, 0, sizeof(hud_msg_pix));
+    I_VideoBuffer = hud_msg_pix;            /* Saturn_Print draws here */
+    Saturn_Print(0, 1, m);
+    I_VideoBuffer = saved;
+    w = Saturn_PrintWidth(m) + 2;
+    w = (w + 7) & ~7;
+    if (w < 8)
+        w = 8;
+    if (w > HU_MSG_W)
+        w = HU_MSG_W;
+    /* repack rows to the texture width */
+    if (w < HU_MSG_W)
+    {
+        int y;
+        for (y = 1; y < HU_MSG_ROWS; y++)
+            D_memcpy(hud_msg_pix + y * w, hud_msg_pix + y * HU_MSG_W, w);
+    }
+    hud_msg_pw     = w;
+    hud_msg_upload = 1;
+}
+
+void Saturn_HUD_EmitMessage(void)
+{
+    if (hud_msg_left <= 0 || !hud_msg || hud_msg_pw <= 0)
+        return;
+    if (Saturn_Vdp1_HudText(hud_msg_pix, hud_msg_pw, HU_MSG_ROWS, hud_msg_upload,
+                            2 + ((saturn_view_w - 320) >> 1), 1))
+        hud_msg_upload = 0;
+}
+
 static void hud_message(player_t *p)
 {
     const char *m   = p->message;
@@ -119,13 +169,11 @@ static void hud_message(player_t *p)
         p->message   = NULL;        /* consumed (vanilla HU_Ticker) */
         hud_msg      = m;
         hud_msg_left = HU_MSGVBLS;
+        hud_msg_render(m);
         dv = 0;
     }
     if (hud_msg_left > 0 && hud_msg)
-    {
         hud_msg_left -= (int)dv;
-        Saturn_Print(2, 2, hud_msg);
-    }
 }
 
 /* ---- palette flashes (2026-11-30) ----

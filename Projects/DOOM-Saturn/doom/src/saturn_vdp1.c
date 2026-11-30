@@ -81,7 +81,12 @@ extern byte *Saturn_SpritePatch(int s, int *w, int *h, int *lofs,
  * checker anyway; quads with unusable textures are SKIPPED. */
 #define V1_CMD_LIMIT       0x10000u
 #define V1_PAGE0_START     0x10000u
-#define V1_PAGE0_END       0x80000u
+/* 2026-11-30: the last 4 KB (0x7F000..0x7FFFF) hold the HUD message
+ * texture (Saturn_Vdp1_HudText) - the message line has to be a VDP1
+ * sprite because the 3D layer covers NBG0 over the whole view. */
+#define V1_PAGE0_END       0x7F000u
+#define V1_HUDTEXT_ADDR    0x7F000u
+#define V1_HUDTEXT_BYTES   0x01000u
 #define V1_PAGE1_START     0x80000u
 #define V1_PAGE1_END       0x80000u
 
@@ -2388,6 +2393,44 @@ int Saturn_Vdp1Spr_Add(int scache, int xA, int xB, int yt, int yb,
     return 0;
 }
 
+/* HUD message line (2026-11-30): pix = pw x rows 8bpp texels (pw a
+ * multiple of 8, texel 0 = transparent), uploaded to the reserved VRAM
+ * slot when upload is set, then drawn 1:1 at (x, y) in palette bank 0
+ * from the psprite buffer (after the gun, so on top of everything).
+ * 1 = queued. */
+int Saturn_Vdp1_HudText(const unsigned char *pix, int pw, int rows,
+                        int upload, int x, int y)
+{
+    uint32_t pmod, size;
+    uint32_t *cmd32;
+
+    if (!pix || pw < 8 || (pw & 7) || rows < 1 || rows > 255
+        || (unsigned)(pw * rows) > V1_HUDTEXT_BYTES)
+        return 0;
+    if (upload)
+    {
+        int i, n = (pw * rows) >> 1;
+        for (i = 0; i < n; i++)
+            V1_VRAM(V1_HUDTEXT_ADDR + 2u * (unsigned)i) =
+                (unsigned short)((pix[2 * i] << 8) | pix[2 * i + 1]);
+    }
+    if (saturn_cmd_w_count >= CMDBUF_W_CAP)
+        return 0;
+    pmod  = ((PMOD_WALL & ~0x0040u) | PMOD_CLIP_IN) & 0xFFFFu;
+    size  = (((uint32_t)pw / 8u) << 8) | ((uint32_t)rows & 0xFFu);
+    cmd32 = (uint32_t *)&saturn_cmd_w[saturn_cmd_w_count];
+    cmd32[0] = 0x00020000u;
+    cmd32[1] = (pmod << 16) | 0u;                       /* bank 0 */
+    cmd32[2] = ((uint32_t)(V1_HUDTEXT_ADDR / 8u) << 16) | size;
+    cmd32[3] = ((uint32_t)(uint16_t)x << 16) | (uint16_t)y;
+    cmd32[4] = ((uint32_t)(uint16_t)(x + pw - 1) << 16) | (uint16_t)y;
+    cmd32[5] = ((uint32_t)(uint16_t)(x + pw - 1) << 16) | (uint16_t)(y + rows - 1);
+    cmd32[6] = ((uint32_t)(uint16_t)x << 16) | (uint16_t)(y + rows - 1);
+    cmd32[7] = 0;
+    saturn_cmd_w_count++;
+    saturn_v1w_cells++;
+    return 1;
+}
 int Saturn_Vdp1Quad_PspMarked(void)
 {
     return (saturn_cmd_w_count > 0);
@@ -3647,6 +3690,9 @@ int  Saturn_Vdp1Spr_Add(int scache, int xA, int xB, int yt, int yb,
     (void)srcrow; (void)rows; (void)shade; (void)mark;
     return 0;
 }
+int  Saturn_Vdp1_HudText(const unsigned char *pix, int pw, int rows,
+                         int upload, int x, int y)
+{ (void)pix; (void)pw; (void)rows; (void)upload; (void)x; (void)y; return 0; }
 int  Saturn_Vdp1Quad_PspMarked(void) { return 0; }
 void Saturn_Vdp1Wall_Frame(void) { }
 

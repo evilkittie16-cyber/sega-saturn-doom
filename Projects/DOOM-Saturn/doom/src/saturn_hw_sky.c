@@ -1118,6 +1118,7 @@ void Saturn_HW_ForceSkyRepaint(void)
     hw_sky_dirty      = 1;
 }
 
+
 #ifndef SATURN_WIN32
 /* ---- VDP2 hardware sky (2026-11-15) -------------------------------------
  * The software fill below costs 7-30 ms on every frame the view angle

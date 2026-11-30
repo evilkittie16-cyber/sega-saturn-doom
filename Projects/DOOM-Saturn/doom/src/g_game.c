@@ -102,6 +102,7 @@ unsigned int saturn_level_gen = 0;   /* ++ at every level load */
  * P_RestoreResp in G_PlayerReborn). d_main.c (title start) and
  * saturn_demo.c set it before calling; the first InitNew clears it. */
 int saturn_new_game = 1;
+int saturn_warp_keep_resp = 0;       /* next Saturn_WarpToLevel keeps playersresp */
 
 void Saturn_G_InitNew(int skill, int episode, int map)
 {
@@ -441,7 +442,10 @@ void Saturn_WarpToLevel(int episode, int map)
     /* Update game episode and map globals */
     saturn_episode = episode;
     saturn_map = map;
-    saturn_new_game = 1;
+    /* a loaded save (pause menu) keeps the loadout saturn_save.c put in
+     * playersresp[0]; warp/restart are pistol starts */
+    saturn_new_game = saturn_warp_keep_resp ? 0 : 1;
+    saturn_warp_keep_resp = 0;
 
     /* Initialize status bar */
     ST_InitEveryLevel();

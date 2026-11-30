@@ -44,8 +44,56 @@ enum {
     MENU_STATE_OPTIONS = 4,
     MENU_STATE_READ1   = 5,
     MENU_STATE_READ2   = 6,
-    MENU_STATE_CREDIT  = 7
+    MENU_STATE_CREDIT  = 7,
+    MENU_STATE_LOAD    = 8
 };
+
+/* saturn_save.c — level-start save slots in internal backup RAM */
+extern int  Saturn_Save_Slots(void);
+extern void Saturn_Save_Describe(int slot, char *out, int cap);
+extern int  Saturn_Save_Valid(int slot);
+extern void Saturn_Save_Invalidate(void);
+extern int  Saturn_Save_Write(int slot);
+extern int  Saturn_Save_Read(int slot);
+
+/* V_DrawPatch: honour the patch's left/top offsets (Saturn_DrawPatchFS
+ * places the top-left corner and ignores them). */
+static void draw_patch_ofs(int x, int y, const void *patch)
+{
+    const byte *p = (const byte *)patch;
+    if (!p)
+        return;
+    Saturn_DrawPatchFS(x - (short)(p[4] | (p[5] << 8)),
+                       y - (short)(p[6] | (p[7] << 8)), patch);
+}
+
+/* Vanilla save/load slot box (M_DrawSaveLoadBorder): text field at (x,y). */
+static void draw_slot_border(int x, int y)
+{
+    const void *c = Saturn_CachePatch("M_LSCNTR");
+    int i;
+
+    draw_patch_ofs(x - 8, y + 7, Saturn_CachePatch("M_LSLEFT"));
+    for (i = 0; i < 24 && c; i++)
+        draw_patch_ofs(x + i * 8, y + 7, c);
+    draw_patch_ofs(x + 24 * 8, y + 7, Saturn_CachePatch("M_LSRGHT"));
+}
+
+/* The slot list (vanilla LoadDef/SaveDef: x 80, y 54, 16 px rows). */
+#define SLOT_X   80
+#define SLOT_Y0  54
+static void draw_slots(void)
+{
+    char line[28];
+    int  i;
+
+    for (i = 0; i < Saturn_Save_Slots(); i++)
+    {
+        draw_slot_border(SLOT_X, SLOT_Y0 + i * 16);
+        Saturn_Save_Describe(i, line, sizeof(line));
+        Saturn_Print(SLOT_X, SLOT_Y0 + i * 16, line);
+    }
+}
 
 static int menu_frame = 0;
 static int menu_start_map = 1;
@@ -158,8 +206,8 @@ static int menu_start_ep = 1;
 
 int Saturn_Menu_Run(int *out_episode, int *out_skill, int *out_demo)
 {
-    static const char *const main_items[4] = {
-        "M_NGAME", "M_OPTION", "M_RDTHIS", "M_QUITG"
+    static const char *const main_items[5] = {
+        "M_NGAME", "M_OPTION", "M_LOADG", "M_RDTHIS", "M_QUITG"
     };
     static const char *const epi_names[4] = {
         "M_EPI1", "M_EPI2", "M_EPI3", "M_EPI4"
@@ -178,6 +226,7 @@ int Saturn_Menu_Run(int *out_episode, int *out_skill, int *out_demo)
     int         epi_cursor = 0;
     int         skill_cursor = 2; /* Default: Hurt Me Plenty */
     int         opt_cursor = 0;
+    int         load_cursor = 0;
     int         episode = 1;
     int         prev = ~0;
     int         cooldown = 8;
@@ -259,7 +308,7 @@ int Saturn_Menu_Run(int *out_episode, int *out_skill, int *out_demo)
             if (logo)
                 Saturn_DrawPatchFS(94, 2, logo);
 
-            for (i = 0; i < 4; i++)
+            for (i = 0; i < 5; i++)
             {
                 const void *p = Saturn_CachePatch(main_items[i]);
                 if (p)
@@ -269,12 +318,12 @@ int Saturn_Menu_Run(int *out_episode, int *out_skill, int *out_demo)
 
             if (edges & BT_MOVEUP)
             {
-                main_cursor = (main_cursor + 3) & 3;
+                main_cursor = (main_cursor + 4) % 5;
                 S_StartSound(0, sfx_pstop);
             }
             if (edges & BT_MOVEDOWN)
             {
-                main_cursor = (main_cursor + 1) & 3;
+                main_cursor = (main_cursor + 1) % 5;
                 S_StartSound(0, sfx_pstop);
             }
 
@@ -286,8 +335,13 @@ int Saturn_Menu_Run(int *out_episode, int *out_skill, int *out_demo)
                 else if (main_cursor == 1)
                     state = MENU_STATE_OPTIONS;
                 else if (main_cursor == 2)
-                    state = MENU_STATE_READ1;
+                {
+                    Saturn_Save_Invalidate();   /* re-read the slots */
+                    state = MENU_STATE_LOAD;
+                }
                 else if (main_cursor == 3)
+                    state = MENU_STATE_READ1;
+                else if (main_cursor == 4)
                     state = MENU_STATE_TITLE;
                 menu_wait_release();
             }
@@ -490,6 +544,47 @@ int Saturn_Menu_Run(int *out_episode, int *out_skill, int *out_demo)
                 menu_wait_release();
             }
         }
+        else if (state == MENU_STATE_LOAD)
+        {
+            draw_title_bg();
+            draw_patch_ofs(72, 28, Saturn_CachePatch("M_LOADG"));
+            draw_slots();
+            draw_skull(SLOT_X - 32, SLOT_Y0 + load_cursor * 16 - 5);
+
+            if (edges & BT_MOVEUP)
+            {
+                if (--load_cursor < 0)
+                    load_cursor = Saturn_Save_Slots() - 1;
+                S_StartSound(0, sfx_pstop);
+            }
+            if (edges & BT_MOVEDOWN)
+            {
+                if (++load_cursor >= Saturn_Save_Slots())
+                    load_cursor = 0;
+                S_StartSound(0, sfx_pstop);
+            }
+            if (edges & (BT_START | BT_ATTACK | BT_SPEED))
+            {
+                if (Saturn_Save_Valid(load_cursor) && Saturn_Save_Read(load_cursor))
+                {
+                    S_StartSound(0, sfx_pistol);
+                    *out_episode = saturn_episode;
+                    *out_skill   = saturn_skill;
+                    print_centered(160, "LOADING...");
+                    I_FinishUpdate();
+                    menu_wait_release();
+                    menu_free_big_patches();
+                    return 2;               /* d_main: start it with the saved loadout */
+                }
+                S_StartSound(0, sfx_oof);   /* empty slot / other WAD */
+            }
+            else if (edges & BT_USE)
+            {
+                S_StartSound(0, sfx_swtchx);
+                state = MENU_STATE_MAIN;
+                menu_wait_release();
+            }
+        }
         else if (state == MENU_STATE_READ1)
         {
             Saturn_ClearRect(0, 0, DOOM_SCREENWIDTH, DOOM_FBHEIGHT, 0);
@@ -537,14 +632,35 @@ int Saturn_Menu_Run(int *out_episode, int *out_skill, int *out_demo)
 }
 
 /* ---- Interactive In-Game Pause Menu ---- */
+enum {
+    PI_RESUME = 0, PI_SAVE, PI_LOAD, PI_WARP, PI_RESTART,
+    PI_STRIPS, PI_PERF, PI_DETAIL, PI_QUIT, PI_COUNT
+};
+#define PAUSE_Y0     34
+#define PAUSE_PITCH  14
+
 static int pause_cursor = 0;
 static int pause_warp_map = 1;
 static int pause_warp_ep  = 1;
 static int pause_bg_drawn = 0;   /* TITLEPIC background already in I_VideoBuffer */
+static int pause_slots    = 0;   /* 0 = main list, PI_SAVE / PI_LOAD = slot list */
+static int pause_slot     = 0;
+
+/* d_main.c / g_game.c: the next warp keeps playersresp (a loaded save) */
+extern int saturn_warp_keep_resp;
+
+static void pause_close(void)
+{
+    extern boolean gamepaused;
+    gamepaused  = 0;
+    pause_slots = 0;
+    menu_free_big_patches();
+}
 
 void Saturn_Pause_Init(void)
 {
     pause_cursor = 0;
+    pause_slots  = 0;
     pause_bg_drawn = 0;
     if (saturn_map >= 1 && saturn_map <= 9)
         pause_warp_map = saturn_map;
@@ -552,28 +668,78 @@ void Saturn_Pause_Init(void)
     S_StartSound(0, sfx_swtchn);
 }
 
-void Saturn_Pause_Tick(int edges)
+/* Slot list (save or load) inside the pause box. */
+static void pause_slots_tick(int edges)
 {
-    extern boolean gamepaused;
-
-    menu_frame++;
-
-    extern volatile int hw_ad_mode;     /* saturn_hw_render.c: 1 = adaptive detail */
+    int n = Saturn_Save_Slots();
 
     if (edges & BT_MOVEUP)
     {
-        if (--pause_cursor < 0)
-            pause_cursor = 6;
+        if (--pause_slot < 0)
+            pause_slot = n - 1;
         S_StartSound(0, sfx_pstop);
     }
     if (edges & BT_MOVEDOWN)
     {
-        if (++pause_cursor >= 7)
+        if (++pause_slot >= n)
+            pause_slot = 0;
+        S_StartSound(0, sfx_pstop);
+    }
+    if (edges & (BT_ATTACK | BT_SPEED | BT_START))
+    {
+        player_t *p = &players[consoleplayer];
+
+        if (pause_slots == PI_SAVE)
+        {
+            int ok = Saturn_Save_Write(pause_slot);
+            S_StartSound(0, ok ? sfx_pistol : sfx_oof);
+            p->message = ok ? "game saved." : "save failed";
+            pause_close();
+        }
+        else if (Saturn_Save_Valid(pause_slot) && Saturn_Save_Read(pause_slot))
+        {
+            S_StartSound(0, sfx_pistol);
+            saturn_warp_episode   = saturn_episode;
+            saturn_warp_map       = saturn_map;
+            saturn_warp_keep_resp = 1;
+            pause_close();
+        }
+        else
+            S_StartSound(0, sfx_oof);   /* empty slot / episode not in this WAD */
+    }
+    else if (edges & BT_USE)
+    {
+        S_StartSound(0, sfx_swtchx);
+        pause_slots = 0;
+    }
+}
+
+void Saturn_Pause_Tick(int edges)
+{
+    extern volatile int hw_ad_mode;     /* saturn_hw_render.c: 1 = adaptive detail */
+
+    menu_frame++;
+
+    if (pause_slots)
+    {
+        pause_slots_tick(edges);
+        return;
+    }
+
+    if (edges & BT_MOVEUP)
+    {
+        if (--pause_cursor < 0)
+            pause_cursor = PI_COUNT - 1;
+        S_StartSound(0, sfx_pstop);
+    }
+    if (edges & BT_MOVEDOWN)
+    {
+        if (++pause_cursor >= PI_COUNT)
             pause_cursor = 0;
         S_StartSound(0, sfx_pstop);
     }
 
-    if (pause_cursor == 1)
+    if (pause_cursor == PI_WARP)
     {
         if (edges & (BT_MOVELEFT | BT_STRAFELEFT))
         {
@@ -586,18 +752,18 @@ void Saturn_Pause_Tick(int edges)
             S_StartSound(0, sfx_pstop);
         }
     }
-    else if (pause_cursor == 3 && (edges & (BT_MOVELEFT | BT_MOVERIGHT | BT_STRAFELEFT | BT_STRAFERIGHT)))
+    else if (pause_cursor == PI_STRIPS && (edges & (BT_MOVELEFT | BT_MOVERIGHT | BT_STRAFELEFT | BT_STRAFERIGHT)))
     {
         Saturn_ToggleWallSubdivision();
         S_StartSound(0, sfx_swtchn);
     }
-    else if (pause_cursor == 4 && (edges & (BT_MOVELEFT | BT_MOVERIGHT | BT_STRAFELEFT | BT_STRAFERIGHT)))
+    else if (pause_cursor == PI_PERF && (edges & (BT_MOVELEFT | BT_MOVERIGHT | BT_STRAFELEFT | BT_STRAFERIGHT)))
     {
         saturn_quiet_hud ^= 1;
         saturn_show_fps  = !saturn_quiet_hud;
         S_StartSound(0, sfx_swtchn);
     }
-    else if (pause_cursor == 5 && (edges & (BT_MOVELEFT | BT_MOVERIGHT | BT_STRAFELEFT | BT_STRAFERIGHT)))
+    else if (pause_cursor == PI_DETAIL && (edges & (BT_MOVELEFT | BT_MOVERIGHT | BT_STRAFELEFT | BT_STRAFERIGHT)))
     {
         hw_ad_mode = !hw_ad_mode;
         S_StartSound(0, sfx_swtchn);
@@ -606,57 +772,53 @@ void Saturn_Pause_Tick(int edges)
     if (edges & (BT_ATTACK | BT_SPEED | BT_START))
     {
         S_StartSound(0, sfx_pistol);
-        if (pause_cursor == 0)
+        switch (pause_cursor)
         {
-            gamepaused = 0;
-            menu_free_big_patches();
-        }
-        else if (pause_cursor == 1)
-        {
+        case PI_RESUME:
+            pause_close();
+            break;
+        case PI_SAVE:
+        case PI_LOAD:
+            Saturn_Save_Invalidate();       /* re-read the slots */
+            pause_slots = pause_cursor;
+            pause_slot  = 0;
+            break;
+        case PI_WARP:
             saturn_warp_episode = pause_warp_ep;
             saturn_warp_map     = pause_warp_map;
-            gamepaused          = 0;
-            menu_free_big_patches();
-        }
-        else if (pause_cursor == 2)
-        {
+            pause_close();
+            break;
+        case PI_RESTART:
             saturn_warp_episode = (saturn_episode > 0) ? saturn_episode : 1;
             saturn_warp_map     = (saturn_map > 0) ? saturn_map : 1;
-            gamepaused          = 0;
-            menu_free_big_patches();
-        }
-        else if (pause_cursor == 3)
-        {
+            pause_close();
+            break;
+        case PI_STRIPS:
             Saturn_ToggleWallSubdivision();
-        }
-        else if (pause_cursor == 4)
-        {
+            break;
+        case PI_PERF:
             saturn_quiet_hud ^= 1;
             saturn_show_fps  = !saturn_quiet_hud;
-        }
-        else if (pause_cursor == 5)
-        {
+            break;
+        case PI_DETAIL:
             hw_ad_mode = !hw_ad_mode;
-        }
-        else if (pause_cursor == 6)
-        {
+            break;
+        case PI_QUIT:
             saturn_quit_to_title = 1;
-            gamepaused           = 0;
-            menu_free_big_patches();
+            pause_close();
+            break;
         }
     }
     else if (edges & BT_USE)
     {
         S_StartSound(0, sfx_swtchx);
-        gamepaused = 0;
-        menu_free_big_patches();
+        pause_close();
     }
 }
 
 void Saturn_Pause_Draw(void)
 {
-    const void *p = Saturn_CachePatch("M_PAUSE");
-    char        wline[24];
+    char wline[28];
 
     Saturn_Vdp1_Enter2D();
 
@@ -674,11 +836,29 @@ void Saturn_Pause_Draw(void)
             Saturn_DrawPatch(0, 0, s_title_patch, 0, 168);
         pause_bg_drawn = 1;
     }
+
+    if (pause_slots)
+    {
+        int i;
+
+        Saturn_ClearRect(28, 6, 264, 156, 0);
+        print_centered(14, pause_slots == PI_SAVE ? "SAVE GAME" : "LOAD GAME");
+        for (i = 0; i < Saturn_Save_Slots(); i++)
+        {
+            Saturn_Save_Describe(i, wline, sizeof(wline));
+            Saturn_Print(76, 40 + i * 18, wline);
+        }
+        draw_skull(48, 34 + pause_slot * 18);
+        print_centered(148, pause_slots == PI_SAVE ? "SAVES THE LEVEL START" : "B = BACK");
+        return;
+    }
+
     Saturn_ClearRect(44, 6, 232, 156, 0);
+    draw_centered(10, Saturn_CachePatch("M_PAUSE"));
 
-    draw_centered(12, p);
-
-    Saturn_Print(76, 40, "RESUME GAME");
+    Saturn_Print(76, PAUSE_Y0 + PI_RESUME * PAUSE_PITCH, "RESUME GAME");
+    Saturn_Print(76, PAUSE_Y0 + PI_SAVE   * PAUSE_PITCH, "SAVE GAME");
+    Saturn_Print(76, PAUSE_Y0 + PI_LOAD   * PAUSE_PITCH, "LOAD GAME");
 
     wline[0] = 'W'; wline[1] = 'A'; wline[2] = 'R'; wline[3] = 'P';
     wline[4] = ' '; wline[5] = 'L'; wline[6] = 'E'; wline[7] = 'V';
@@ -686,16 +866,19 @@ void Saturn_Pause_Draw(void)
     wline[12] = 'E'; wline[13] = (char)('0' + pause_warp_ep);
     wline[14] = 'M'; wline[15] = (char)('0' + pause_warp_map);
     wline[16] = 0;
-    Saturn_Print(76, 58, wline);
+    Saturn_Print(76, PAUSE_Y0 + PI_WARP * PAUSE_PITCH, wline);
 
-    Saturn_Print(76, 76, "RESTART LEVEL");
-    Saturn_Print(76, 94, saturn_wall_subdivision ? "WALL STRIPS: ON" : "WALL STRIPS: OFF");
-    Saturn_Print(76, 112, (!saturn_quiet_hud || saturn_show_fps) ? "PERF HUD: ON" : "PERF HUD: OFF");
+    Saturn_Print(76, PAUSE_Y0 + PI_RESTART * PAUSE_PITCH, "RESTART LEVEL");
+    Saturn_Print(76, PAUSE_Y0 + PI_STRIPS * PAUSE_PITCH,
+                 saturn_wall_subdivision ? "WALL STRIPS: ON" : "WALL STRIPS: OFF");
+    Saturn_Print(76, PAUSE_Y0 + PI_PERF * PAUSE_PITCH,
+                 (!saturn_quiet_hud || saturn_show_fps) ? "PERF HUD: ON" : "PERF HUD: OFF");
     {
         extern volatile int hw_ad_mode;
-        Saturn_Print(76, 130, hw_ad_mode ? "DETAIL: AUTO" : "DETAIL: FULL");
+        Saturn_Print(76, PAUSE_Y0 + PI_DETAIL * PAUSE_PITCH,
+                     hw_ad_mode ? "DETAIL: AUTO" : "DETAIL: FULL");
     }
-    Saturn_Print(76, 148, "QUIT TO TITLE");
+    Saturn_Print(76, PAUSE_Y0 + PI_QUIT * PAUSE_PITCH, "QUIT TO TITLE");
 
-    draw_skull(48, 34 + pause_cursor * 18);
+    draw_skull(48, PAUSE_Y0 - 6 + pause_cursor * PAUSE_PITCH);
 }
